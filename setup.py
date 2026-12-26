@@ -37,12 +37,13 @@ class OptionalBuildExt(build_ext):
             return
         for ext in self.extensions:
             if self.compiler.compiler_type == "msvc":
-                ext.extra_compile_args = ["/O2", "/std:c++17", "/openmp"]
+                ext.extra_compile_args = ["/O2", "/std:c++17", "/fp:precise", "/openmp"]
                 ext.extra_link_args = []
             else:
                 args = ["-O3", "-std=c++17", "-fPIC"]
-                if self._supports_flag(self.compiler, "-fno-math-errno"):
-                    args.append("-fno-math-errno")
+                for fl in ("-fno-math-errno", "-ffp-contract=off"):
+                    if self._supports_flag(self.compiler, fl):
+                        args.append(fl)
                 links = []
                 if sys.platform != "darwin" and self._supports_flag(self.compiler, "-fopenmp"):
                     args.append("-fopenmp")

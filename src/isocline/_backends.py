@@ -52,6 +52,32 @@ class _PqlTile(ctypes.Structure):
     ]
 
 
+class _RowPage(ctypes.Structure):
+    """ABI shared with RowPage in the native sparse kernels."""
+
+    _fields_ = [
+        ("ptr", ctypes.c_void_p),
+        ("indices", ctypes.c_void_p),
+        ("values", ctypes.c_void_p),
+        ("stride", ctypes.c_int64),
+    ]
+
+
+def _arguments(fn, buffers):
+    """Match trailing array arguments to their registered native pointer types."""
+    expected = fn.argtypes[-len(buffers):]
+    for a, t in zip(buffers, expected):
+        if a is None or isinstance(a, ctypes.Array):
+            yield a
+            continue
+        if not a.flags.c_contiguous or not a.flags.aligned:
+            raise ValueError('expected contiguous, aligned native arrays')
+        if t is not ctypes.c_void_p and t._type_ is not ctypes.c_char:
+            if a.dtype != np.dtype(t._type_):
+                raise TypeError(f'expected {np.dtype(t._type_)} array, got {a.dtype}')
+        yield a.ctypes.data_as(t)
+
+
 def _configure_c_abi(lib):
     c_dp = ctypes.POINTER(ctypes.c_double)
     c_i32p = ctypes.POINTER(ctypes.c_int32)
@@ -214,6 +240,31 @@ def _configure_c_abi(lib):
             *([ctypes.c_double] * 5),
         ]
         lib.umi_rows_c.restype = None
+    if hasattr(lib, 'iso_window_project'):
+        i64 = ctypes.c_int64
+        c_u32p = ctypes.POINTER(ctypes.c_uint32)
+        c_buf = ctypes.POINTER(ctypes.c_char)
+        page = ctypes.POINTER(_RowPage)
+        for name, args in (
+            ('iso_window_project', [i64, i64, page, c_i64p, c_dp, c_dp]),
+            ('iso_window_append', [i64, i64, c_i64p, c_i32p, c_buf, c_i64p, c_i32p, c_buf]),
+            ('iso_window_moments', [i64] * 4 + [page, c_i32p] + [c_dp] * 6),
+            ('iso_reduce_counts', [i64] * 7 + [
+                page, c_i64p, c_i64p, c_dp, c_dp, c_u8p, c_u32p, c_dp, c_dp,
+                c_dp, c_i64p, c_i64p, c_dp,
+            ]),
+            ('iso_level_contraction', [i64, i64, page, c_i32p, c_dp, c_dp]),
+            ('iso_leaf_signal', [i64] * 5 + [page, c_i64p, c_i64p, c_dp, c_dp]),
+            ('iso_line_gram', [i64] * 5 + [page, c_i64p] + [c_dp] * 4),
+        ):
+            fn = getattr(lib, name)
+            fn.argtypes = args
+            fn.restype = None
+        lib.isocline_stars.argtypes = [i64] * 8 + [
+            c_i64p, c_vp, c_vp, c_dp, c_dp, c_dp, c_dp, c_dp,
+            c_i32p, c_i32p, c_dp, c_i8p, c_i64p,
+        ]
+        lib.isocline_stars.restype = i64
     return lib
 
 

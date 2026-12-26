@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use Isocline in your research, please cite it as below."
 title: "Isocline: Zero-Tuning Donor-Aware Continuous Single-Cell and Bulk Differential Expression"
-version: "0.9.1"
+version: "0.10.0"
 date-released: "2026-12-25"
 license: MIT
 authors:
