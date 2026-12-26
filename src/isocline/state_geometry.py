@@ -47,7 +47,9 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
     """
     from .math_core import canonicalize_sparse_checked, iter_row_chunks
 
+    from ._windows import RowWindows
     Y = canonicalize_sparse_checked(Y)
+    windows = isinstance(Y, RowWindows)
     n, p = Y.shape
     dense_cs = min(chunk_size, 1024) if not sp.issparse(Y) else chunk_size
     d = np.asarray(donor_idx, dtype=np.int64)
@@ -58,7 +60,9 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
 
     # Pass 1: per-cell library sizes L (strictly zero-copy on CSR — avoids scipy's full-data float64 copy!)
     L = np.empty(n, dtype=np.float64)
-    if sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array):
+    if windows and Y.lengths is not None:
+        L[:]=Y.lengths
+    elif sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array):
         ip, da = Y.indptr, Y.data
         for s in range(0, n, 4096):
             e = min(n, s + 4096)
@@ -114,7 +118,9 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
             mu, sq_w, sq_wt, zc_handles = res_zc
         else:
             use_fast_csr = False
-    if not use_fast_csr:
+    if windows:
+        Y.moments(np.where(row_ok,d_map[d],-1),inv_L_all,w_all,w_all+t_all,mu,sq_w,sq_wt)
+    elif not use_fast_csr:
         for s, e, blk in iter_row_chunks(Y, chunk_size=dense_cs):
             m_b = row_ok[s:e]
             if not np.any(m_b):
@@ -169,6 +175,8 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
                 zc_handles[0], zc_handles[1], zc_handles[2], zc_handles[3], zc_handles[4],
                 zc_handles[5], zc_handles[6], wt_sqrt_all, m, work_buf=ata_work_buf,
             )
+        elif windows:
+            ata = Y.gram(wt_sqrt_all, m)
         else:
             ata = np.zeros(p, dtype=np.float64)
             for s, e, blk in iter_row_chunks(Y, chunk_size=dense_cs):
@@ -248,6 +256,8 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
                         zc_handles[0], zc_handles[1], zc_handles[2], zc_handles[3], zc_handles[4],
                         zc_handles[5], zc_handles[6], wt_sqrt_all, M_mat, work_buf=wb,
                     )
+                elif windows:
+                    ata_b = Y.gram(wt_sqrt_all, M_mat)
                 else:
                     ata_b = np.zeros((p, b_loc), dtype=np.float64)
                     for s_i, e_i, blk in iter_row_chunks(Y, chunk_size=dense_cs):
@@ -379,6 +389,10 @@ def pooled_hollow_chart(Y, donor_idx: np.ndarray, D: int, chunk_size: int = 50_0
                 zc_handles[0], zc_handles[1], zc_handles[2], zc_handles[3], zc_handles[4],
                 zc_handles[5], zc_handles[6], inv_L_all, V_sc, shift_mu,
             )
+        elif windows:
+            Z = Y.project(V_sc)
+            Z *= inv_L_all[:, None]
+            Z -= shift_mu
         else:
             Z = np.empty((n, r), dtype=np.float64)
             for s, e, blk in iter_row_chunks(Y, chunk_size=dense_cs):
@@ -840,6 +854,7 @@ def _search_unimodal_split(X: np.ndarray, d: np.ndarray, use_local_pr: bool = Fa
         return None, {"n": n, "p": p, "D": D_loc, "score": None}
 
     U_init = np.vstack(init_dirs)
+    del init_dirs, Z
     cpp_res = proposals_search_batch_cpp(F, U_init, d_dense.astype(np.int64), D_loc, unimodal_denom=UNIMODAL_BOUND_DENOM, max_iter=MAX_PROPOSAL_ITERS)
     winner = -np.inf
     summary: dict = {}
@@ -1022,6 +1037,10 @@ def _exact_shot_var_batch(
     A = V_sc @ (Q_or @ U_yo)  # (p_genes, M)
     A2 = A * A
     L_sub = np.maximum(L_cell[idx_rows] if idx_rows is not None else L_cell, 1.0)
+    from ._windows import RowWindows
+    if isinstance(Y_raw, RowWindows):
+        num = Y_raw.project(A2, idx_rows)
+        return np.maximum(num / (L_sub[:, None] ** 2), 0.0)
     if sp.isspmatrix_csr(Y_raw) or isinstance(Y_raw, sp.csr_array):
         from ._backends import csr_shot_var_batch_zero_copy_cpp
         sv_cpp = csr_shot_var_batch_zero_copy_cpp(Y_raw, idx_rows, L_sub, A2)
@@ -1071,19 +1090,15 @@ def _joint_unimodal_tree(
     """Donor-replicated unimodal valley tree gated by exact 7/9 theorem (C++ Ward search)
     and placed at the exact 1D shot-noise-debiased heteroscedastic EM crossover."""
     n_tot = len(d)
-    work = [np.arange(n_tot, dtype=np.int64)]
-    leaves: list[np.ndarray] = []
-    trace: list[dict] = []
-    while work:
-        take = work.pop()
-        Xn = X[take]
+    from ._windows import RowWindows
+    def axis(node):
+        name,take=node
+        Xn = X if len(take)==n_tot else X[take]
         dn = d[take]
         y, b = _search_unimodal_split(Xn, dn, use_local_pr=(len(take) < n_tot))
         b["split"] = y is not None
-        trace.append(b)
         if y is None:
-            leaves.append(take)
-            continue
+            return b,None,None
         # Refine ONLY the winning accepted split via fast C++ 1D shot-noise-debiased EM!
         n_loc = len(take)
         n_l = int(np.sum(y))
@@ -1115,21 +1130,62 @@ def _joint_unimodal_tree(
                     else:
                         order, t_ward, xs = None, 0, None
                     if order is not None and 1 < t_ward < n_loc - 1:
-                        s2_sh = None
-                        if shot_ctx is not None:
-                            Y_raw, V_sc, Q_or, L_cell = shot_ctx
-                            u_yo = W_node @ u_f
-                            s2_sh = _exact_shot_var_batch(Y_raw, V_sc, Q_or, L_cell, take, u_yo[:, None], n_tot)[:, 0][order]
-                        t_em = _cut_1d_em(xs, s2_sh, t_ward, max_iter=200)
-                        y_em = np.zeros(n_loc, dtype=bool)
-                        y_em[order[:t_em]] = True
-                        if int(np.sum(y_em)) >= 1 and int(np.sum(~y_em)) >= 1:
-                            y = y_em
-        work.extend([take[y], take[~y]])
-    lab = np.zeros(n_tot, dtype=np.int64)
-    for i, z in enumerate(leaves):
-        lab[z] = i
-    return lab, trace
+                        return b,y,(order,t_ward,xs,W_node @ u_f)
+        return b,y,None
+
+    states=[((),np.arange(n_tot,dtype=np.int64))]
+    leaves={}; trace={}
+    while states:
+        paths=[]; axes=[]; positions={}; nxt=[]
+        ledger = [(node, axis(node)) for node in states]
+        for (name,take),(b,y,prepared) in ledger:
+            trace[name]=b
+            if y is None:
+                leaves[name]=take
+                continue
+            paths.append((name,take,y,prepared))
+            if prepared is not None:
+                positions[name]=len(axes)
+                axes.append(prepared[-1][:,None])
+        use_wave=False
+        if shot_ctx is not None and axes:
+            Y_raw,V_sc,Q_or,L_cell=shot_ctx
+            use_wave=(isinstance(Y_raw,RowWindows) and Y_raw.lengths is not None
+                      and np.dtype(np.intp).itemsize==8 and Q_or is not None and
+                      L_cell is not None and len(L_cell)==n_tot)
+            if use_wave:
+                columns=np.full(n_tot,-1,dtype=np.int32)
+                for name,take,y,prepared in paths:
+                    if prepared is not None: columns[take]=positions[name]
+                # Multiply each axis as the reference GEMV, never a GEMM that
+                # could change the last bit beside a tied Ward split.
+                coef=np.empty((len(axes),V_sc.shape[0]))
+                for i,u in enumerate(axes):
+                    a=V_sc @ (Q_or @ u);coef[i]=(a*a)[:,0]
+                shot=Y_raw.wave(columns,coef)
+                del coef,columns
+        for name,take,y,prepared in paths:
+            if prepared is not None:
+                order,t_ward,xs,u_yo=prepared
+                s2_sh=None
+                if shot_ctx is not None:
+                    if use_wave:
+                        L_sub=np.maximum(L_cell[take],1.)
+                        s2_sh=np.maximum(shot[take]/(L_sub**2),0.)[order]
+                    else:
+                        s2_sh=_exact_shot_var_batch(Y_raw,V_sc,Q_or,L_cell,take,u_yo[:,None],n_tot)[:,0][order]
+                t_em=_cut_1d_em(xs,s2_sh,t_ward,max_iter=200)
+                if 0<t_em<len(y):
+                    y=np.zeros(len(take),dtype=bool)
+                    y[order[:t_em]]=True
+            # The stack-based reference visits right children first. Sorting
+            # path tuples restores both its diagnostic order and state labels.
+            nxt.extend(((name+(0,),take[~y]),(name+(1,),take[y])))
+        if use_wave: del shot
+        states=nxt
+    lab=np.zeros(n_tot,dtype=np.int64)
+    for i,key in enumerate(sorted(leaves)):lab[leaves[key]]=i
+    return lab,[trace[key] for key in sorted(trace)]
 
 
 def _pair1d_eb_leaf_assign(
@@ -1163,6 +1219,7 @@ def _pair1d_eb_leaf_assign(
     # Exact GL(p)-invariant pooled-within-leaf whitener
     R0 = Yc - mu_init[s_init]
     Sw = (R0.T * (w / max(W_tot, 1e-30))) @ R0
+    del R0
     Sw = 0.5 * (Sw + Sw.T)
     ev, V = np.linalg.eigh(Sw)
     ev_max = float(ev.max()) if len(ev) > 0 else 0.0
@@ -1173,6 +1230,7 @@ def _pair1d_eb_leaf_assign(
         return s_init.copy()
     W_wh = V[:, keep] / np.sqrt(ev[keep])[None, :]
     Z_or = Yc @ W_wh  # (N, p_wh)
+    del Yc
     p_wh = Z_or.shape[1]
 
     d_arr = np.asarray(d, dtype=np.int64)
@@ -1227,6 +1285,7 @@ def _pair1d_eb_leaf_assign(
             break
         U_K = Vt[:d_K].T  # (p_wh, d_K)
         Z_sub = Z_or @ U_K
+        del Z_or
         mu_sub = mu_k @ U_K
         s2_uk_tot = np.sum(_shot_proj_batch(U_K), axis=1) if use_shot else np.zeros(N, dtype=np.float64)
         d_perp = d_K - 1
@@ -1271,6 +1330,11 @@ def _pair1d_eb_leaf_assign(
                 cov_leaf[k] = (Rk.T * (lw / max(float(np.sum(lw)), 1e-30))) @ Rk
 
         # Exact O(K * G) weighted leaf shot profile + bounded pair-block A2 (<= 32 MB peak!)
+        from . import _tournament
+        from ._windows import RowWindows
+        encoded=(use_shot and isinstance(Y_raw_c,RowWindows) and Y_raw_c.lengths is not None
+                 and np.dtype(np.intp).itemsize==8)
+        star = None
         U_y_pairs = None
         A2_pairs = None
         s2p_leaf_pairs = None
@@ -1281,7 +1345,11 @@ def _pair1d_eb_leaf_assign(
             L_safe_all = np.maximum(np.asarray(L_ctx_c, dtype=np.float64), 1.0)
             w_invL2 = w / (L_safe_all * L_safe_all)
             G_raw = Y_raw_c.shape[1]
-            if is_csr_raw:
+            if encoded or is_csr_raw or getattr(Y_raw_c, "format", None) in ("csr", "csc"):
+                star = _tournament.reserve(K, G_raw)
+            if encoded:
+                y_shot_leaf=Y_raw_c.leaf_signal(s_cur,w_invL2,K)
+            elif is_csr_raw:
                 from ._backends import csr_weighted_leaf_sum_zero_copy_cpp
                 y_shot_leaf = csr_weighted_leaf_sum_zero_copy_cpp(Y_raw_c, s_cur, w_invL2, K)
                 if y_shot_leaf is None:
@@ -1312,6 +1380,7 @@ def _pair1d_eb_leaf_assign(
             if G_raw * n_pairs <= 16_000_000:
                 A2_pairs = V_sc_c @ (Q_or_c @ U_y_pairs)
                 A2_pairs **= 2
+                _tournament.pack(star,0,pairs,A2_pairs)
                 s2p_leaf_pairs = np.maximum(y_shot_leaf @ A2_pairs, 0.0)
             else:
                 p_blk_sz = max(16, min(512, 16_000_000 // max(G_raw, 1)))
@@ -1320,9 +1389,11 @@ def _pair1d_eb_leaf_assign(
                     q1 = min(q0 + p_blk_sz, n_pairs)
                     A_pb = V_sc_c @ (Q_or_c @ U_y_pairs[:, q0:q1])
                     A_pb **= 2
+                    _tournament.pack(star,q0,pairs,A_pb)
                     s2p_leaf_pairs[:, q0:q1] = np.maximum(y_shot_leaf @ A_pb, 0.0)
                     del A_pb
             del y_shot_leaf
+            if star is not None: A2_pairs = None
 
         pa_arr = np.empty(n_pairs, dtype=np.int32)
         pb_arr = np.empty(n_pairs, dtype=np.int32)
@@ -1373,6 +1444,7 @@ def _pair1d_eb_leaf_assign(
         L_safe_c = np.maximum(np.asarray(L_ctx_c, dtype=np.float64), 1.0) if (use_shot and L_ctx_c is not None) else None
         G_raw_v = Y_raw_c.shape[1] if has_shot_raw else 0
         p_blk_v = max(16, min(512, 16_000_000 // max(G_raw_v, 1))) if has_shot_raw else n_pairs
+        coefs = np.stack([ma_arr,mb_arr,va_arr,vb_arr,voa_arr,vob_arr])
         for c0 in range(0, N, chunk_n):
             c1 = min(c0 + chunk_n, N)
             P_blk = Z_sub[c0:c1] @ U_sub_all  # (nb, n_pairs)
@@ -1382,12 +1454,24 @@ def _pair1d_eb_leaf_assign(
                 idx_blk = np.arange(c0, c1, dtype=np.int64) if is_csr_raw else None
                 Y_sl_csr = None
                 Y_sl_den = None
+                if star is not None and encoded:
+                    for part,offset,fragment in Y_raw_c.fragments(c0,c1):
+                        s_new[c0:c1][part], _ = _tournament.reduce(
+                            star,fragment,offset,L_blk[part],P_blk[part],s2_uk_tot[c0:c1][part],
+                            d2_sub[c0:c1][part],pa_arr,pb_arr,coefs,act_i8,d_perp)
+                    continue
                 if not is_csr_raw:
                     Y_sl = Y_raw_c[c0:c1]
                     if sp.issparse(Y_sl):
                         Y_sl_csr = Y_sl if (sp.isspmatrix_csr(Y_sl) or isinstance(Y_sl, sp.csr_array)) else Y_sl.tocsr()
                     else:
                         Y_sl_den = np.asarray(Y_sl, dtype=np.float64)
+                if star is not None and (is_csr_raw or Y_sl_csr is not None):
+                    s_new[c0:c1], _ = _tournament.reduce(
+                        star, Y_raw_c if is_csr_raw else Y_sl_csr,
+                        c0 if is_csr_raw else 0, L_blk, P_blk, s2_uk_tot[c0:c1],
+                        d2_sub[c0:c1], pa_arr, pb_arr, coefs, act_i8, d_perp)
+                    continue
                 if A2_pairs is not None:
                     if is_csr_raw:
                         S2_blk = csr_shot_var_batch_zero_copy_cpp(Y_raw_c, idx_blk, L_blk, A2_pairs)

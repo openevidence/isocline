@@ -468,145 +468,161 @@ def compute_strata_sufficient_stats(
                     "kappa_kg": None, "depth_ratio_kd": None,
         }
 
-    C = np.zeros((K, D, G), dtype=np.float64)
-    L = np.zeros((K, D), dtype=np.float64)
-    S2 = np.zeros((K, D), dtype=np.float64)
-    T3 = np.zeros((K, D), dtype=np.float64)
-    cnt = np.zeros((K, D), dtype=np.int64)
-    ell = np.empty(N, dtype=np.float64)
-    g_s2_amp = np.zeros(G, dtype=np.float64)
-    g_nnz_amp = np.zeros(G, dtype=np.int64)
+    reduced=None
+    from ._windows import RowWindows
+    if isinstance(Y,RowWindows) and backend!='numpy' and np.dtype(np.intp).itemsize==8:
+        reduced=Y.groups(donor_idx,stratum_idx,K,D,chunk_size)
+    if reduced is not None:
+        keys, L, S2, T3, cnt = reduced
+        ell = Y.lengths
+        C = np.zeros((K, D, G), dtype=np.uint32)
+        g_s2_amp = np.zeros(G, dtype=np.float64)
+        g_nnz_amp = np.zeros(G, dtype=np.int64)
+        Y.reduce(keys, L, chunk_size, C, amp=g_s2_amp, seen=g_nnz_amp)
+        frac_ni=0.
+        if validate_counts:
+            _warn_if_non_integer(frac_ni, looks_log=Y.maximum<25,is_binary=Y.maximum==1,
+                                 n_ni_donors=0,n_log_donors=0,n_donors=D)
+    else:
+        C = np.zeros((K, D, G), dtype=np.float64)
+        L = np.zeros((K, D), dtype=np.float64)
+        S2 = np.zeros((K, D), dtype=np.float64)
+        T3 = np.zeros((K, D), dtype=np.float64)
+        cnt = np.zeros((K, D), dtype=np.int64)
+        ell = np.empty(N, dtype=np.float64)
+        g_s2_amp = np.zeros(G, dtype=np.float64)
+        g_nnz_amp = np.zeros(G, dtype=np.int64)
 
 
-    bad_nf_tot, bad_neg_tot, nonint_tot, chk_tot = 0, 0, 0, 0
-    max_val_seen = 0.0
-    min_pos_seen = np.inf
-    d_ni_cnt = np.zeros(D, dtype=np.int64)
-    d_ck_cnt = np.zeros(D, dtype=np.int64)
-    d_max_val = np.zeros(D, dtype=np.float64)
+        bad_nf_tot, bad_neg_tot, nonint_tot, chk_tot = 0, 0, 0, 0
+        max_val_seen = 0.0
+        min_pos_seen = np.inf
+        d_ni_cnt = np.zeros(D, dtype=np.int64)
+        d_ck_cnt = np.zeros(D, dtype=np.int64)
+        d_max_val = np.zeros(D, dtype=np.float64)
 
-    # Pass 1: Zero-copy chunked accumulation of C, L, S2, T3, cnt + forensic check!
-    eff_cs = min(chunk_size, 512) if not sp.issparse(Y) else chunk_size
-    for s, e, blk in _count_tiles(Y, chunk_size=eff_cs):
-        d_c = donor_idx[s:e]
-        s_c = stratum_idx[s:e]
-        if sp.issparse(blk):
-            b_csr = blk if (sp.isspmatrix_csr(blk) or isinstance(blk, sp.csr_array)) else blk.tocsr()
-            used_cpp_fa = False
-            if b_csr.nnz > 0 and backend in ("auto", "cpp", "cuda"):
-                used_cpp_fa, max_val_seen, min_pos_seen = csr_forensic_amp_stats_cpp(
-                    b_csr, d_c, D, G, validate_counts,
-                    g_s2_amp, g_nnz_amp, d_ni_cnt, d_ck_cnt, d_max_val,
-                    max_val_seen, min_pos_seen,
+        # Pass 1: Zero-copy chunked accumulation of C, L, S2, T3, cnt + forensic check!
+        eff_cs = min(chunk_size, 512) if not sp.issparse(Y) else chunk_size
+        for s, e, blk in _count_tiles(Y, chunk_size=eff_cs):
+            d_c = donor_idx[s:e]
+            s_c = stratum_idx[s:e]
+            if sp.issparse(blk):
+                b_csr = blk if (sp.isspmatrix_csr(blk) or isinstance(blk, sp.csr_array)) else blk.tocsr()
+                used_cpp_fa = False
+                if b_csr.nnz > 0 and backend in ("auto", "cpp", "cuda"):
+                    used_cpp_fa, max_val_seen, min_pos_seen = csr_forensic_amp_stats_cpp(
+                        b_csr, d_c, D, G, validate_counts,
+                        g_s2_amp, g_nnz_amp, d_ni_cnt, d_ck_cnt, d_max_val,
+                        max_val_seen, min_pos_seen,
+                    )
+                if not used_cpp_fa and validate_counts and b_csr.nnz > 0:
+                    indptr_b = b_csr.indptr
+                    data_b = b_csr.data
+                    tol_s = 1e-4 if data_b.dtype.itemsize <= 4 else 1e-5
+                    n_rows_b = b_csr.shape[0]
+                    for rs in range(0, n_rows_b, 4096):
+                        re = min(n_rows_b, rs + 4096)
+                        p0_i = int(indptr_b[rs]); p1_i = int(indptr_b[re])
+                        if p1_i <= p0_i:
+                            continue
+                        dat_sl = data_b[p0_i:p1_i]
+                        d_sl = d_c[rs:re]
+                        rnnz = np.diff(indptr_b[rs:re + 1])
+                        np.add.at(d_ck_cnt, d_sl, rnnz)
+                        fin_m = np.isfinite(dat_sl)
+                        if not np.any(fin_m):
+                            continue
+                        dat_ok = dat_sl[fin_m]
+                        mv = float(np.max(dat_ok))
+                        if mv > max_val_seen:
+                            max_val_seen = mv
+                        pos_d = dat_ok[dat_ok > 0.0]
+                        if pos_d.size > 0:
+                            mpv = float(np.min(pos_d))
+                            if mpv < min_pos_seen:
+                                min_pos_seen = mpv
+                        d_rep = np.repeat(d_sl, rnnz)
+                        ni_s = fin_m & (np.abs(dat_sl - np.round(dat_sl)) > tol_s * np.maximum(1.0, np.abs(dat_sl)))
+                        if np.any(ni_s):
+                            np.add.at(d_ni_cnt, d_rep[ni_s], 1)
+                        np.maximum.at(d_max_val, d_rep[fin_m], dat_ok.astype(np.float64, copy=False))
+                ell_c, bnf, bneg, nni, nck = accumulate_csr_chunk(
+                    b_csr, d_c, s_c, K, D, G, C, L, S2, T3, cnt, backend=backend
                 )
-            if not used_cpp_fa and validate_counts and b_csr.nnz > 0:
-                indptr_b = b_csr.indptr
-                data_b = b_csr.data
-                tol_s = 1e-4 if data_b.dtype.itemsize <= 4 else 1e-5
-                n_rows_b = b_csr.shape[0]
-                for rs in range(0, n_rows_b, 4096):
-                    re = min(n_rows_b, rs + 4096)
-                    p0_i = int(indptr_b[rs]); p1_i = int(indptr_b[re])
-                    if p1_i <= p0_i:
-                        continue
-                    dat_sl = data_b[p0_i:p1_i]
-                    d_sl = d_c[rs:re]
-                    rnnz = np.diff(indptr_b[rs:re + 1])
-                    np.add.at(d_ck_cnt, d_sl, rnnz)
-                    fin_m = np.isfinite(dat_sl)
-                    if not np.any(fin_m):
-                        continue
-                    dat_ok = dat_sl[fin_m]
-                    mv = float(np.max(dat_ok))
-                    if mv > max_val_seen:
-                        max_val_seen = mv
-                    pos_d = dat_ok[dat_ok > 0.0]
-                    if pos_d.size > 0:
-                        mpv = float(np.min(pos_d))
-                        if mpv < min_pos_seen:
-                            min_pos_seen = mpv
-                    d_rep = np.repeat(d_sl, rnnz)
-                    ni_s = fin_m & (np.abs(dat_sl - np.round(dat_sl)) > tol_s * np.maximum(1.0, np.abs(dat_sl)))
-                    if np.any(ni_s):
-                        np.add.at(d_ni_cnt, d_rep[ni_s], 1)
-                    np.maximum.at(d_max_val, d_rep[fin_m], dat_ok.astype(np.float64, copy=False))
-            ell_c, bnf, bneg, nni, nck = accumulate_csr_chunk(
-                b_csr, d_c, s_c, K, D, G, C, L, S2, T3, cnt, backend=backend
-            )
-            ell[s:e] = ell_c
-            bad_nf_tot += bnf; bad_neg_tot += bneg; nonint_tot += nni; chk_tot += nck
-            if not used_cpp_fa and b_csr.nnz > 0:
-                da_b, ix_b = b_csr.data, b_csr.indices
-                for p0 in range(0, da_b.size, 2_000_000):
-                    p1 = p0 + 2_000_000
-                    d_sl = da_b[p0:p1].astype(np.float64, copy=False)
-                    ix_sl = ix_b[p0:p1]
-                    g_s2_amp += np.bincount(ix_sl, weights=d_sl * d_sl, minlength=G)
-                    pos_m = d_sl > 0.0
-                    if np.any(pos_m):
-                        g_nnz_amp += np.bincount(ix_sl[pos_m], minlength=G)
-
-        else:
-            arr_c = np.asarray(blk, dtype=np.float64)
-            if validate_counts and arr_c.size > 0:
-                if not np.all(np.isfinite(arr_c)):
-                    bad_nf_tot += 1
-                elif float(np.min(arr_c)) < -1e-9:
-                    bad_neg_tot += 1
-                else:
-                    mv = float(np.max(arr_c))
-                    if mv > max_val_seen:
-                        max_val_seen = mv
-                    pos_arr = arr_c[arr_c > 0.0]
-                    if pos_arr.size > 0:
-                        mpv = float(np.min(pos_arr))
-                        if mpv < min_pos_seen:
-                            min_pos_seen = mpv
-                    tol = 1e-4 if getattr(blk, "dtype", np.float64).itemsize <= 4 else 1e-5
-                    ni_row = np.sum(np.abs(arr_c - np.round(arr_c)) > tol * np.maximum(1.0, np.abs(arr_c)), axis=1)
-                    ck_row = np.sum(arr_c > 0.0, axis=1)
-                    np.add.at(d_ni_cnt, d_c, ni_row)
-                    np.add.at(d_ck_cnt, d_c, np.maximum(ck_row, 1))
-                    np.maximum.at(d_max_val, d_c, np.max(arr_c, axis=1))
-                    nonint_tot += int(np.sum(ni_row))
-                    chk_tot += int(np.sum(np.maximum(ck_row, 1)))
-            if bad_nf_tot == 0 and bad_neg_tot == 0:
-                ell_c = arr_c.sum(axis=1)
                 ell[s:e] = ell_c
-                bucket = s_c.astype(np.int64) * np.int64(D) + d_c.astype(np.int64)
-                KD = K * D
-                C_flat = C.reshape(KD, G)
-                np.add.at(C_flat, bucket, arr_c)
-                g_s2_amp += np.sum(arr_c * arr_c, axis=0)
-                g_nnz_amp += np.sum(arr_c > 0.0, axis=0)
+                bad_nf_tot += bnf; bad_neg_tot += bneg; nonint_tot += nni; chk_tot += nck
+                if not used_cpp_fa and b_csr.nnz > 0:
+                    da_b, ix_b = b_csr.data, b_csr.indices
+                    for p0 in range(0, da_b.size, 2_000_000):
+                        p1 = p0 + 2_000_000
+                        d_sl = da_b[p0:p1].astype(np.float64, copy=False)
+                        ix_sl = ix_b[p0:p1]
+                        g_s2_amp += np.bincount(ix_sl, weights=d_sl * d_sl, minlength=G)
+                        pos_m = d_sl > 0.0
+                        if np.any(pos_m):
+                            g_nnz_amp += np.bincount(ix_sl[pos_m], minlength=G)
 
-                L += np.bincount(bucket, weights=ell_c, minlength=KD).reshape(K, D)
-                S2 += np.bincount(bucket, weights=ell_c ** 2, minlength=KD).reshape(K, D)
-                T3 += np.bincount(bucket, weights=ell_c ** 3, minlength=KD).reshape(K, D)
-                cnt += np.bincount(bucket, minlength=KD).astype(np.int64).reshape(K, D)
+            else:
+                arr_c = np.asarray(blk, dtype=np.float64)
+                if validate_counts and arr_c.size > 0:
+                    if not np.all(np.isfinite(arr_c)):
+                        bad_nf_tot += 1
+                    elif float(np.min(arr_c)) < -1e-9:
+                        bad_neg_tot += 1
+                    else:
+                        mv = float(np.max(arr_c))
+                        if mv > max_val_seen:
+                            max_val_seen = mv
+                        pos_arr = arr_c[arr_c > 0.0]
+                        if pos_arr.size > 0:
+                            mpv = float(np.min(pos_arr))
+                            if mpv < min_pos_seen:
+                                min_pos_seen = mpv
+                        tol = 1e-4 if getattr(blk, "dtype", np.float64).itemsize <= 4 else 1e-5
+                        ni_row = np.sum(np.abs(arr_c - np.round(arr_c)) > tol * np.maximum(1.0, np.abs(arr_c)), axis=1)
+                        ck_row = np.sum(arr_c > 0.0, axis=1)
+                        np.add.at(d_ni_cnt, d_c, ni_row)
+                        np.add.at(d_ck_cnt, d_c, np.maximum(ck_row, 1))
+                        np.maximum.at(d_max_val, d_c, np.max(arr_c, axis=1))
+                        nonint_tot += int(np.sum(ni_row))
+                        chk_tot += int(np.sum(np.maximum(ck_row, 1)))
+                if bad_nf_tot == 0 and bad_neg_tot == 0:
+                    ell_c = arr_c.sum(axis=1)
+                    ell[s:e] = ell_c
+                    bucket = s_c.astype(np.int64) * np.int64(D) + d_c.astype(np.int64)
+                    KD = K * D
+                    C_flat = C.reshape(KD, G)
+                    np.add.at(C_flat, bucket, arr_c)
+                    g_s2_amp += np.sum(arr_c * arr_c, axis=0)
+                    g_nnz_amp += np.sum(arr_c > 0.0, axis=0)
 
-        if validate_counts and bad_nf_tot > 0:
-            raise ValueError("Input count matrix contains NaN or Inf values.")
-        if validate_counts and bad_neg_tot > 0:
-            raise ValueError("Isocline requires nonnegative raw counts (found negative values).")
+                    L += np.bincount(bucket, weights=ell_c, minlength=KD).reshape(K, D)
+                    S2 += np.bincount(bucket, weights=ell_c ** 2, minlength=KD).reshape(K, D)
+                    T3 += np.bincount(bucket, weights=ell_c ** 3, minlength=KD).reshape(K, D)
+                    cnt += np.bincount(bucket, minlength=KD).astype(np.int64).reshape(K, D)
 
-    frac_ni = float(nonint_tot / max(chk_tot, 1))
-    if validate_counts:
-        d_frac_ni = np.where(d_ck_cnt > 0, d_ni_cnt / np.maximum(d_ck_cnt, 1), 0.0)
-        n_ni_d = int(np.sum(d_frac_ni > 0.05))
-        n_log_d = int(np.sum((d_frac_ni > 0.05) & (d_max_val < 25.0) & (d_max_val > 0.0)))
-        is_bin = bool(
-            np.isfinite(min_pos_seen) and max_val_seen > 0.0 and max_val_seen <= 1.0 + 1e-5
-            and min_pos_seen >= 1.0 - 1e-5 and frac_ni <= 1e-5 and n_ni_d == 0
-        )
-        _warn_if_non_integer(
-            frac_ni,
-            looks_log=(max_val_seen < 25.0 and max_val_seen > 0.0),
-            is_binary=is_bin,
-            n_ni_donors=n_ni_d,
-            n_log_donors=n_log_d,
-            n_donors=D,
-        )
+            if validate_counts and bad_nf_tot > 0:
+                raise ValueError("Input count matrix contains NaN or Inf values.")
+            if validate_counts and bad_neg_tot > 0:
+                raise ValueError("Isocline requires nonnegative raw counts (found negative values).")
+
+        frac_ni = float(nonint_tot / max(chk_tot, 1))
+        if validate_counts:
+            d_frac_ni = np.where(d_ck_cnt > 0, d_ni_cnt / np.maximum(d_ck_cnt, 1), 0.0)
+            n_ni_d = int(np.sum(d_frac_ni > 0.05))
+            n_log_d = int(np.sum((d_frac_ni > 0.05) & (d_max_val < 25.0) & (d_max_val > 0.0)))
+            is_bin = bool(
+                np.isfinite(min_pos_seen) and max_val_seen > 0.0 and max_val_seen <= 1.0 + 1e-5
+                and min_pos_seen >= 1.0 - 1e-5 and frac_ni <= 1e-5 and n_ni_d == 0
+            )
+            _warn_if_non_integer(
+                frac_ni,
+                looks_log=(max_val_seen < 25.0 and max_val_seen > 0.0),
+                is_binary=is_bin,
+                n_ni_donors=n_ni_d,
+                n_log_donors=n_log_d,
+                n_donors=D,
+            )
 
     # Estimate technical shot-noise amplification scale kappa_amp >= 1.0 via smooth pair-zero-weighted
     # low-occupancy Fano dispersion: weight w_g = (1 - p_det_g)^2 = exp(-2 * lam_g) (exact Poisson
@@ -625,7 +641,7 @@ def compute_strata_sufficient_stats(
             pos_cnt_kd = np.bincount(bkt_pc, minlength=K * D).astype(np.int64).reshape(K, D)
     is_bulk_single_row = bool(K == 1 and int(np.max(pos_cnt_kd)) <= 1)
 
-    g_s1_amp = C.sum(axis=(0, 1))
+    g_s1_amp = C.sum(axis=(0, 1), dtype=np.float64)
     ok_amp = (g_nnz_amp >= 5) & (g_nnz_amp < N_exp - 1) & (g_s1_amp > 0.0)
     kappa_amp = 1.0
     if not is_bulk_single_row and N_exp >= 4 and int(np.sum(ok_amp)) >= 10:
@@ -662,37 +678,39 @@ def compute_strata_sufficient_stats(
     valid_mc = (L > 0.0) & (rho < 0.999) & (pos_cnt_kd >= 2)
     has_multi_cell = bool(np.any(valid_mc))
     if has_multi_cell:
-        for s, e, blk in _count_tiles(Y, chunk_size=chunk_size):
-            d_c = donor_idx[s:e]
-            s_c = stratum_idx[s:e]
-            ell_c = ell[s:e]
-            if sp.issparse(blk):
-                accumulate_psi_chunk(
-                    blk, d_c, s_c, ell_c, K, D, G, C, L, S2, pos_cnt_kd,
-                    rss_k, backend=backend, occ_out=occ_k,
-                    sum_y2_out=sum_y2_kdg, sum_ye_out=sum_ye_kdg,
-                )
-            else:
-                arr_c = np.asarray(blk, dtype=np.float64)
-                for k in range(K):
-                    mk_mask = (s_c == k)
-                    if not np.any(mk_mask):
-                        continue
-                    for d in range(D):
-                        if not valid_mc[k, d]:
-                            continue
-                        mkd = mk_mask & (d_c == d)
-                        if not np.any(mkd):
-                            continue
-                        lam = C[k, d] / L[k, d]
-                        yc = arr_c[mkd]
-                        ec = ell_c[mkd][:, None]
-                        q_dc = np.sum(yc * yc, axis=0); ye_dc = np.sum(yc * ec, axis=0)
-                        rss_k[k] += q_dc - 2.0 * lam * ye_dc
-                        if sum_y2_kdg is not None: sum_y2_kdg[k, d] += q_dc
-                        if sum_ye_kdg is not None: sum_ye_kdg[k, d] += ye_dc
-                        occ_k[k] += np.sum(yc > 0.0, axis=0)
-
+        if reduced is not None:
+            Y.reduce(keys, L, chunk_size, C, valid=valid_mc, Q=sum_y2_kdg, T=sum_ye_kdg, occ=occ_k, rss=rss_k)
+        else:
+          for s, e, blk in _count_tiles(Y, chunk_size=chunk_size):
+              d_c = donor_idx[s:e]
+              s_c = stratum_idx[s:e]
+              ell_c = ell[s:e]
+              if sp.issparse(blk):
+                  accumulate_psi_chunk(
+                      blk, d_c, s_c, ell_c, K, D, G, C, L, S2, pos_cnt_kd,
+                      rss_k, backend=backend, occ_out=occ_k,
+                      sum_y2_out=sum_y2_kdg, sum_ye_out=sum_ye_kdg,
+                  )
+              else:
+                  arr_c = np.asarray(blk, dtype=np.float64)
+                  for k in range(K):
+                      mk_mask = (s_c == k)
+                      if not np.any(mk_mask):
+                          continue
+                      for d in range(D):
+                          if not valid_mc[k, d]:
+                              continue
+                          mkd = mk_mask & (d_c == d)
+                          if not np.any(mkd):
+                              continue
+                          lam = C[k, d] / L[k, d]
+                          yc = arr_c[mkd]
+                          ec = ell_c[mkd][:, None]
+                          q_dc = np.sum(yc * yc, axis=0); ye_dc = np.sum(yc * ec, axis=0)
+                          rss_k[k] += q_dc - 2.0 * lam * ye_dc
+                          if sum_y2_kdg is not None: sum_y2_kdg[k, d] += q_dc
+                          if sum_ye_kdg is not None: sum_ye_kdg[k, d] += ye_dc
+                          occ_k[k] += np.sum(yc > 0.0, axis=0)
         for k in range(K):
             for d in range(D):
                 if not valid_mc[k, d]:
@@ -781,7 +799,7 @@ def compute_strata_sufficient_stats(
     psi_raw = np.where(den_psi > 1e-24, np.maximum(0.0, num_psi / np.maximum(den_psi, 1e-24)), 0.0)
     psi_cell = np.zeros_like(psi_raw)
     for k in range(K):
-        tot_g = C[k].sum(axis=0)
+        tot_g = C[k].sum(axis=0, dtype=np.float64)
         expr = tot_g > 0
         if int(np.sum(expr)) > 20 and np.any(psi_raw[k, expr] > 0):
             lg = np.log1p(tot_g[expr])
@@ -1458,7 +1476,8 @@ def smyth_phipson_eb(
 
     z = np.log(np.maximum(s2, 1e-12))
     med_chi2_shift = np.zeros(G, dtype=np.float64)
-    med_chi2_shift[valid] = np.log(np.maximum(stats.chi2.ppf(0.5, df_vec[valid]) / df_vec[valid], 1e-12))
+    df_unique, df_inv = np.unique(df_vec[valid], return_inverse=True)
+    med_chi2_shift[valid] = np.log(np.maximum(stats.chi2.ppf(0.5, df_unique)[df_inv] / df_vec[valid], 1e-12))
     z_adj = z - med_chi2_shift
 
     if log_mean is not None and n_val >= 40:
@@ -1499,7 +1518,7 @@ def smyth_phipson_eb(
         d0_global = float(np.exp(0.5 * (lo_l + hi_l)))
 
     f_med_shift = np.zeros(G, dtype=np.float64)
-    f_med_shift[valid] = np.log(np.maximum(stats.f.ppf(0.5, df_vec[valid], d0_global), 1e-12)) - med_chi2_shift[valid]
+    f_med_shift[valid] = np.log(np.maximum(stats.f.ppf(0.5, df_unique, d0_global)[df_inv], 1e-12)) - med_chi2_shift[valid]
     s2_prior = np.exp(trend_z - f_med_shift)
 
     # Order-statistic upper-tail prior-df adjustment in log-survival space + running-minimum monotone envelope
@@ -3181,38 +3200,53 @@ def fit_isocline_atom(
             gauge_infl = _invariant_gauge_inflation(s2_post, Finv_cc, V_gauge)
         else:
             gauge_infl = np.maximum(gauge_infl, _invariant_gauge_inflation(s2_post, Finv_cc, V_extra_b))
-    # Continuous bounded effective-donor factor max(1.0, 2.0 / D_eff) in [1.0, 2.0]:
-    # Strictly 1.0 whenever every arm has >= 2 balanced donors (all bulk & balanced scRNA-seq),
-    # and strictly C^0-continuous as a donor's weight fades to 0+ (exact limit 2.0 == donor absent, zero endpoint cliff!).
+    # Reference-level-, arm-swap-, and sample-order-invariant continuous effective-donor factor
+    # max(1.0, 2.0 / D_eff)^2 in [1.0, 4.0]: projects contrast x1 orthogonal to span(X0) at the
+    # observation level so uninvolved groups in >=3-group designs carry zero leverage (u_d = 0)
+    # and paired blocks in partially paired random-intercept designs retain full within-block support
+    # when aggregated per block within positive and negative leverage sides separately.
     s_arm_inv = np.ones(Ge, dtype=np.float64)
     if q == 1 and (bid_active_fixed is None) and Da >= 3:
-        if use_re_gls and bid_a is not None:
+        _re_blk = bool(use_re_gls and bid_a is not None)
+        if _re_blk:
             _, _ib_sa = np.unique(bid_a, return_inverse=True)
             _B_sa = int(np.max(_ib_sa)) + 1
-            if _B_sa >= 3:
-                _B_sa_ind = np.zeros((_B_sa, Da), dtype=np.float64)
-                _B_sa_ind[_ib_sa, np.arange(Da)] = 1.0
-                xc_unit = (_B_sa_ind @ X_active_des[:, -1]) / np.maximum(np.sum(_B_sa_ind, axis=1), 1.0)
-                w_unit = _B_sa_ind @ w_full
-            else:
-                xc_unit = np.empty(0, dtype=np.float64)
-                w_unit = np.empty((0, Ge), dtype=np.float64)
         else:
-            xc_unit = X_active_des[:, -1]
-            w_unit = w_full
-        _xc_c = xc_unit - np.mean(xc_unit) if xc_unit.size > 0 else xc_unit
-        _xc_scl = max(float(np.max(np.abs(_xc_c))), 1e-30) if _xc_c.size > 0 else 1.0
-        _xc_norm = _xc_c / _xc_scl
-        u_xc = np.unique(np.round(_xc_norm, 8))
-        if len(u_xc) == 2:
-            d_eff_min = np.full(Ge, 2.0, dtype=np.float64)
-            for v_u in u_xc:
-                wu = w_unit[np.abs(_xc_norm - v_u) <= 1e-6]
-                w_s = np.sum(wu, axis=0)
-                w_s2 = np.sum(wu * wu, axis=0)
-                de_w = np.where(w_s2 > 1e-30, (w_s * w_s) / np.maximum(w_s2, 1e-30), 1.0)
-                d_eff_min = np.minimum(d_eff_min, de_w)
-            s_arm_inv = np.maximum(1.0, 2.0 / np.maximum(d_eff_min, 1.0)) ** 2
+            _ib_sa = None
+            _B_sa = Da
+        if _B_sa >= 3:
+            _x1_u = X_active_des[:, -1]
+            _p0_u = X_active_des.shape[1] - 1
+            if _p0_u > 0:
+                _X0_u = X_active_des[:, :_p0_u]
+                _cn0 = np.linalg.norm(_X0_u, axis=0)
+                _kp0 = _cn0 > 1e-15
+                if np.any(_kp0):
+                    _u0, _s0, _ = np.linalg.svd(_X0_u[:, _kp0] / _cn0[_kp0][None, :], full_matrices=False)
+                    _Q0 = _u0[:, _s0 > 1e-10 * max(Da, int(_kp0.sum())) * float(_s0[0])]
+                    _u_c = _x1_u - _Q0 @ (_Q0.T @ _x1_u)
+                else:
+                    _u_c = _x1_u - float(np.mean(_x1_u))
+            else:
+                _u_c = _x1_u - float(np.mean(_x1_u))
+            _u_scl = max(float(np.max(np.abs(_u_c))), 1e-30)
+            _u_norm = _u_c / _u_scl
+            _pos_m = _u_norm > 1e-7
+            _neg_m = _u_norm < -1e-7
+            if np.any(_pos_m) and np.any(_neg_m):
+                d_eff_min = np.full(Ge, 2.0, dtype=np.float64)
+                for _side_m in (_pos_m, _neg_m):
+                    _a_obs = w_full[_side_m] * np.abs(_u_norm[_side_m])[:, None]
+                    if _re_blk:
+                        _a = np.zeros((_B_sa, Ge), dtype=np.float64)
+                        np.add.at(_a, _ib_sa[_side_m], _a_obs)
+                    else:
+                        _a = _a_obs
+                    _a_s = np.sum(_a, axis=0)
+                    _a_s2 = np.sum(_a * _a, axis=0)
+                    _de = np.where(_a_s2 > 1e-30, (_a_s * _a_s) / np.maximum(_a_s2, 1e-30), 1.0)
+                    d_eff_min = np.minimum(d_eff_min, _de)
+                s_arm_inv = np.maximum(1.0, 2.0 / np.maximum(d_eff_min, 1.0)) ** 2
     F_stat = (delta_D / q) / np.maximum(s2_post * gauge_infl * s_arm_inv, 1e-12)
 
     lfc_e = np.zeros(Ge)

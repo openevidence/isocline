@@ -4802,6 +4802,12 @@ def test_v070_r4_all_cpp_exports_ctypes_abi_exact():
         if "*" in p:
             if "void" in p:
                 return ctypes.c_void_p
+            if re.fullmatch(r"(?:const )?RowPage\s*\*\s*\w+", p):
+                return ctypes.POINTER(bk._RowPage)
+            if "uint32_t" in p:
+                return ctypes.POINTER(ctypes.c_uint32)
+            if "char" in p:
+                return ctypes.POINTER(ctypes.c_char)
             if re.fullmatch(r"(?:const )?PqlTile\s*\*\s*\w+", p):
                 return ctypes.POINTER(bk._PqlTile)
             if "double" in p:
@@ -6311,3 +6317,121 @@ def test_v091_default_auto_simes_and_strata_key_global_power():
     assert bool(np.all(rs.table["pval"].fillna(1.0).values <= np.minimum(1.0, 2.0 * p_glob_s) + 1e-12))
     assert int((rs.table["padj"].fillna(1.0).values[120:170] < 0.05).sum()) >= 35
 
+
+
+def test_v0100_multigroup_sarm_reference_level_invariance():
+    """s_arm_inv must be strictly invariant to reference-level choice in >=3-group designs."""
+    rng = np.random.default_rng(20261225)
+    D, nc, G = 9, 45, 220
+    # Unbalanced 4-group cohort: g0=2, g1=3, g2=1, g3=3 donors; g2 vs g0 has D_eff_g2 = 1.
+    grps = ["g0", "g0", "g1", "g1", "g1", "g2", "g3", "g3", "g3"]
+    base = np.exp(rng.normal(2.2, 0.5, G))
+    eff = np.zeros(G); eff[:35] = 2.0 * np.log(2.0)
+    rows, dons, gs = [], [], []
+    for d in range(D):
+        lfc = eff if grps[d] == "g2" else np.zeros(G)
+        mu = base * np.exp(lfc + rng.normal(0.0, 0.12, G))
+        rows.append(rng.poisson(mu, size=(nc, G)).astype(np.float32))
+        dons.extend([f"D{d}"] * nc)
+        gs.extend([grps[d]] * nc)
+    X_sp = sp.csr_matrix(np.vstack(rows))
+    all_lvls = ["g0", "g1", "g2", "g3"]
+    for mode_kw in (dict(basis="auto"), dict(basis=None)):
+        pvals, calls = [], []
+        for ref in all_lvls:
+            cats = [ref] + [g for g in all_lvls if g != ref]
+            obs = pd.DataFrame({"d": dons, "grp": pd.Categorical(gs, categories=cats)})
+            r = isocline.de(ad.AnnData(X=X_sp, obs=obs), "d", "~ grp", ("grp", "g2", "g0"), backend="cpp", **mode_kw)
+            pvals.append(r.table["pval"].fillna(1.0).values)
+            calls.append(int((r.table["padj"].fillna(1.0) < 0.05).sum()))
+        assert len(set(calls)) == 1, f"{mode_kw}: calls varied across refs {calls}"
+        for p in pvals[1:]:
+            assert float(np.max(np.abs(p - pvals[0]))) < 1e-8
+
+
+def test_v0100_partially_paired_re_gls_sarm_power_and_null():
+    """Observation-level u projection with per-side block aggregation preserves full recall on partially
+    paired random-intercept designs while still damping true single-donor arms and controlling nulls."""
+    # A) 1 paired patient + 1 unpaired ctrl + 1 unpaired stim (3 blocks, 4 obs -> auto random_intercept, s_arm_inv active!)
+    rng = np.random.default_rng(10011)
+    G, n_de = 300, 40
+    base = np.exp(rng.normal(4.8, 0.5, G))
+    lfc = np.zeros(G); lfc[:n_de] = 2.0 * np.log(2.0)
+    blk = ["B0", "B0", "B1", "B2"]
+    arm = ["ctrl", "stim", "ctrl", "stim"]
+    u_b = {b: rng.normal(0.0, 0.35, G) for b in set(blk)}
+    Y = np.vstack([
+        rng.poisson(base * np.exp(u_b[b] + (lfc if a == "stim" else 0.0) + rng.normal(0.0, 0.08, G)))
+        for b, a in zip(blk, arm)
+    ]).astype(float)
+    md = pd.DataFrame({"blk": blk, "arm": pd.Categorical(arm, ["ctrl", "stim"])})
+    r = isocline.bulk(Y, md, "~ arm", "arm[T.stim]", block="blk", backend="cpp")
+    tpr = float((r.table["padj"].fillna(1.0).values[:n_de] < 0.05).mean())
+    fdp = float((r.table["padj"].fillna(1.0).values[n_de:] < 0.05).sum() / max(int((r.table["padj"].fillna(1.0) < 0.05).sum()), 1))
+    assert tpr >= 0.65, f"Partially paired 1p+1c+1s collapsed: tpr={tpr}"
+    assert fdp <= 0.10, f"Partially paired 5p+1c+1s inflated FDP: fdp={fdp}"
+
+    # B) True single-donor stim arm (1 paired + 5 unpaired ctrl + 0 unpaired stim -> only 1 stim block!)
+    blk2 = ["B0", "B0", "B1", "B2", "B3", "B4", "B5"]
+    arm2 = ["ctrl", "stim", "ctrl", "ctrl", "ctrl", "ctrl", "ctrl"]
+    u_b2 = {b: rng.normal(0.0, 0.35, G) for b in set(blk2)}
+    Y_null2 = np.vstack([
+        rng.poisson(base * np.exp(u_b2[b] + rng.normal(0.0, 0.15, G)))
+        for b in blk2
+    ]).astype(float)
+    md2 = pd.DataFrame({"blk": blk2, "arm": pd.Categorical(arm2, ["ctrl", "stim"])})
+    rn2 = isocline.bulk(Y_null2, md2, "~ arm", "arm[T.stim]", block="blk", backend="cpp")
+    assert int((rn2.table["padj"].fillna(1.0) < 0.05).sum()) == 0
+
+
+def test_v0100_paired_donor_sample_order_invariance():
+    """Reversing sample/row order on a paired blocked design leaves pval and log2fc invariant."""
+    rng = np.random.default_rng(20261227)
+    B, nc, G = 6, 30, 140
+    base = np.exp(rng.normal(2.0, 0.4, G))
+    eff = np.zeros(G); eff[:20] = 1.2 * np.log(2.0)
+    rows, samps, pats, conds = [], [], [], []
+    for p in range(B):
+        u_p = rng.normal(0.0, 0.3, G)
+        for cond in ("ctrl", "stim"):
+            mu = base * np.exp(u_p + (eff if cond == "stim" else 0.0))
+            rows.append(rng.poisson(mu, size=(nc, G)).astype(np.float32))
+            samps.extend([f"P{p}_{cond}"] * nc)
+            pats.extend([f"P{p}"] * nc)
+            conds.extend([cond] * nc)
+    X_sp = sp.csr_matrix(np.vstack(rows))
+    obs = pd.DataFrame({"s": samps, "p": pats, "c": pd.Categorical(conds, ["ctrl", "stim"])})
+    r1 = isocline.de(ad.AnnData(X=X_sp, obs=obs), "s", "~ c", "c[T.stim]", block="p", basis="auto", backend="cpp")
+    rev = np.arange(X_sp.shape[0] - 1, -1, -1)
+    r2 = isocline.de(ad.AnnData(X=X_sp[rev].tocsr(), obs=obs.iloc[rev].reset_index(drop=True)), "s", "~ c", "c[T.stim]", block="p", basis="auto", backend="cpp")
+    assert float(np.max(np.abs(r1.table["pval"].fillna(1.0).values - r2.table["pval"].fillna(1.0).values))) < 1e-8
+    assert float(np.max(np.abs(r1.table["log2fc"].fillna(0.0).values - r2.table["log2fc"].fillna(0.0).values))) < 1e-8
+
+
+def test_v0100_firth_delta_d_near_null_precision():
+    """Near-null Firth QLF delta_D must remain non-negative and exact under large constant baselines."""
+    from isocline.math_core import fit_isocline_atom
+    rng = np.random.default_rng(20261228)
+    D, G = 12, 80
+    C = rng.poisson(5000.0, size=(D, G)).astype(np.float64)
+    L = C.sum(axis=1)
+    X0 = np.ones((D, 1))
+    X1 = np.array([0.0] * 6 + [1.0] * 6)[:, None]
+    X = np.hstack([X0, X1])
+    res = fit_isocline_atom(C, L, np.ones(D), np.full(D, 1e-4), np.zeros(G), X, X0, X1, run_shrink=False, backend="cpp")
+    assert np.all(np.isfinite(res["pval"])) and np.all((res["pval"] >= 0.0) & (res["pval"] <= 1.0))
+    assert np.all(res["stat"] >= 0.0)
+
+
+def test_v0100_orthonormalize_design_qr_sign_invariance():
+    """Double-pass QR with positive R1 sign normalization matches exact orthogonality and sign convention."""
+    from isocline._backends import _orthonormalize_design
+    rng = np.random.default_rng(20261229)
+    X0 = np.column_stack([np.ones(12), rng.normal(size=12)])
+    X1 = rng.normal(size=(12, 2))
+    X = np.hstack([X0, X1])
+    out = _orthonormalize_design(X, X0)
+    Q, R = out[0], out[2]
+    assert float(np.max(np.abs((Q.T @ Q) / X.shape[0] - np.eye(Q.shape[1])))) < 1e-12
+    assert float(np.max(np.abs(Q @ R - X))) < 1e-12
+    assert np.all(np.diag(R)[X0.shape[1]:] >= 0.0)

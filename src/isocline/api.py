@@ -473,8 +473,11 @@ def _run_state_geometry_de(
     p0, q = X0.shape[1], X1.shape[1]
 
     # 0. Stream-validate finite nonnegative counts AND identify zero-total empty cells BEFORE spectral chart!
+    from ._windows import RowWindows
     L_cell_all = np.empty(N_orig, dtype=np.float64)
-    if sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array):
+    if isinstance(Y, RowWindows) and Y.lengths is not None:
+        L_cell_all[:] = Y.lengths
+    elif sp.isspmatrix_csr(Y) or isinstance(Y, sp.csr_array):
         ip_v, da_v = Y.indptr, Y.data
         for pos0 in range(0, da_v.size, 2_000_000):
             sl = da_v[pos0:pos0 + 2_000_000]
@@ -523,7 +526,10 @@ def _run_state_geometry_de(
             UserWarning,
             stacklevel=3,
         )
-        Y_work = Y[nz_mask] if not hasattr(Y, "file") else Y[np.flatnonzero(nz_mask)]
+        if isinstance(Y, RowWindows):
+            Y_work = Y.subset_rows(np.flatnonzero(nz_mask))
+        else:
+            Y_work = Y[nz_mask] if not hasattr(Y, "file") else Y[np.flatnonzero(nz_mask)]
         donor_work = donor_idx[nz_mask]
         L_work = L_cell_all[nz_mask]
     else:
@@ -541,7 +547,7 @@ def _run_state_geometry_de(
         _is_bin_work = False
     else:
         # 1. Arm-blind donor-conditioned hollow correlation chart + rotation-invariant unimodal tree partition
-        _is_bin_work = _is_strictly_binary_matrix(Y_work)
+        _is_bin_work = (Y_work.maximum == 1 if isinstance(Y_work, RowWindows) and Y_work.lengths is not None else _is_strictly_binary_matrix(Y_work))
         if _is_bin_work:
             if sp.issparse(Y_work) or isinstance(Y_work, np.ndarray):
                 _Y_bin_csr = Y_work.tocsr() if sp.issparse(Y_work) else sp.csr_matrix(Y_work, dtype=np.float32)
@@ -586,7 +592,7 @@ def _run_state_geometry_de(
             _blk_same_x = not bool(np.any(_within_block_center_design(X, _b_inv_x, int(_b_inv_x.max()) + 1) != 0.0))
         _neff_grp_work = block_id[donor_work] if (block_id is not None and _blk_same_x) else donor_work
         strata_work, geo_diag = partition_arm_blind(Z_chart, _L_part, donor_work, Y_raw=_Y_part, V_sc=_V_sc_chart, neff_group=_neff_grp_work)
-        del _V_sc_chart, _Y_part
+        del _V_sc_chart, _Y_part, Z_chart
         K = int(geo_diag["K"])
         if n_zero_dropped > 0:
             strata_full = np.full(N_orig, -1, dtype=np.int64)
@@ -1660,8 +1666,32 @@ def de(
     """
     t0 = time.perf_counter()
     b = resolve_backend(backend)
+    from ._windows import RowWindows, row_windows
     Y = canonicalize_sparse_checked(adata.layers[layer] if layer is not None else adata.X)
-    Y, _ = _maybe_recover_log1p_umi_counts(Y, native=b != "numpy")
+    _rw_owned = row_windows(Y, chunk_size, native=b == "cpp")
+    Y = _rw_owned
+    try:
+        return _de_impl(
+            adata=adata, donor_key=donor_key, formula=formula, contrast=contrast,
+            donor_metadata=donor_metadata, block=block, basis=basis, strata_key=strata_key,
+            layer=layer, offset=offset, weights=weights, lfc_threshold=lfc_threshold,
+            compute_stratum_shrink=compute_stratum_shrink, backend=b, chunk_size=chunk_size,
+            Y=Y, t0=t0,
+        )
+    finally:
+        if isinstance(_rw_owned, RowWindows):
+            _rw_owned.close()
+
+
+def _de_impl(
+    adata, donor_key, formula, contrast, donor_metadata, block, basis, strata_key,
+    layer, offset, weights, lfc_threshold, compute_stratum_shrink, backend, chunk_size,
+    Y, t0,
+):
+    from ._windows import RowWindows
+    b = backend
+    if not (isinstance(Y, RowWindows) and Y.unit_steps):
+        Y, _ = _maybe_recover_log1p_umi_counts(Y, native=b != "numpy")
     N, G = Y.shape
     gene_names = _deduplicate_names([str(g) for g in adata.var_names])
     obs_names = adata.obs_names

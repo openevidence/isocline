@@ -12,6 +12,9 @@
 #include <cfloat>
 #include <cmath>
 #include <math.h>
+#if defined(__clang__)
+#pragma STDC FP_CONTRACT OFF
+#endif
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -48,6 +51,42 @@
 #endif
 
 namespace {
+
+// A single comparison rule serves exhaustive and certified sparse voting.
+struct EdgeQ {
+    int a, b;
+    double ma, mb, va, vb, oa, ob;
+    inline double compare(double p, double s2p, double total, const double *dist, int64_t dp,
+                          double inv_dp) const {
+        const double eps_v = 1e-6;
+        const double da = p - ma, db = p - mb;
+        const double da_sq = da * da, db_sq = db * db;
+        double dav = va + s2p, dbv = vb + s2p;
+        if (dav < eps_v)
+            dav = eps_v;
+        if (dbv < eps_v)
+            dbv = eps_v;
+        double lla = -0.5 * (da_sq / dav + std::log(dav));
+        double llb = -0.5 * (db_sq / dbv + std::log(dbv));
+        if (dp > 0) {
+            double ra = dist[a] - da_sq, rb = dist[b] - db_sq;
+            if (ra < 0.)
+                ra = 0.;
+            if (rb < 0.)
+                rb = 0.;
+            const double s2o = (total > s2p) ? ((total - s2p) * inv_dp) : 0.;
+            double doa = oa + s2o, dob = ob + s2o;
+            if (doa < eps_v)
+                doa = eps_v;
+            if (dob < eps_v)
+                dob = eps_v;
+            lla -= 0.5 * (ra / doa + static_cast<double>(dp) * std::log(doa));
+            llb -= 0.5 * (rb / dob + static_cast<double>(dp) * std::log(dob));
+        }
+        const double v = llb - lla;
+        return v > 0. ? 1. : (v < 0. ? 0. : 0.5);
+    }
+};
 
 inline double norm_cdf(double x) {
     return 0.5 * std::erfc(-x * 0.70710678118654752440);
@@ -2472,151 +2511,155 @@ static inline double canonical_odd_sign_c(int64_t n, const double* v) {
     return 1.0;
 }
 
-
 struct RadixScratch {
-    std::vector<uint64_t> ka, kb;
-    std::vector<int64_t> ia, ib;
+    std::vector<int64_t> temp;
+    std::vector<int64_t> offsets;
+    int lanes = 1;
 };
 
-static inline uint64_t double_to_radix_key(double val) {
-    // Normalize -0.0 to +0.0 so -0.0 and +0.0 share an identical key (exact std::stable_sort parity!)
-    if (val == 0.0) val = 0.0;
-    uint64_t u = 0;
-    std::memcpy(&u, &val, sizeof(uint64_t));
-    const uint64_t mask = (u & (uint64_t(1) << 63)) ? ~uint64_t(0) : (uint64_t(1) << 63);
-    return u ^ mask;
-}
-
-static inline void radix_argsort_f64_impl(
-    int64_t n,
-    const double* ISOCLINE_RESTRICT v,
-    std::vector<int64_t>& ord,
-    RadixScratch& sc
-) {
-    ord.resize((size_t)n);
-    if (n < 2048) {
-        for (int64_t i = 0; i < n; ++i) ord[i] = i;
-        std::stable_sort(ord.begin(), ord.end(), [v](int64_t a, int64_t b) {
-            return v[a] < v[b];
-        });
+// Three stable digits leave a permutation of bins. The coordinate of a bin
+// is nondecreasing in the projected value; equal coordinates are resolved
+// against the original double and its row id, not treated as equal values.
+static inline void radix_argsort_f64_impl(int64_t n, const double *v, std::vector<int64_t> &ord,
+                                          RadixScratch &sc) {
+    ord.resize(n);
+    auto ordinary = [&]() {
+        for (int64_t i = 0; i < n; ++i)
+            ord[i] = i;
+        std::stable_sort(ord.begin(), ord.end(), [&](int64_t a, int64_t b) { return v[a] < v[b]; });
+    };
+    if (n < 2048 || n > UINT32_MAX) {
+        ordinary();
         return;
     }
-
-    // 6-pass LSD radix sort: 11+11+11+11+11+9 = 64 bits (fused single-pass 6-way histogram, zero UB!)
-    static constexpr int SHIFTS[6] = {0, 11, 22, 33, 44, 55};
-    static constexpr uint64_t MASKS[6] = {0x7FFu, 0x7FFu, 0x7FFu, 0x7FFu, 0x7FFu, 0x1FFu};
-    static constexpr int BINS[6] = {2048, 2048, 2048, 2048, 2048, 512};
-
-    uint64_t hist[6][2048];
-    std::memset(hist, 0, sizeof(hist));
-
-    sc.ka.resize((size_t)n);
-    sc.ia.resize((size_t)n);
-    uint64_t* ISOCLINE_RESTRICT ka = sc.ka.data();
-    int64_t* ISOCLINE_RESTRICT ia = sc.ia.data();
-
-    bool has_nan = false;
+#if defined(_OPENMP) && (_OPENMP >= 201511)
+    const int64_t lanes = sc.lanes;
+#else
+    const int64_t lanes = 1;
+#endif
+    constexpr int stride = 1 << 11;
+    double lo = v[0], hi = v[0];
+    bool finite = true;
     for (int64_t i = 0; i < n; ++i) {
-        const double vi = v[i];
-        if (std::isnan(vi)) {
-            has_nan = true;
-            break;
-        }
-        const uint64_t key = double_to_radix_key(vi);
-        ka[i] = key;
-        ia[i] = i;
-        hist[0][key & 0x7FFu]++;
-        hist[1][(key >> 11) & 0x7FFu]++;
-        hist[2][(key >> 22) & 0x7FFu]++;
-        hist[3][(key >> 33) & 0x7FFu]++;
-        hist[4][(key >> 44) & 0x7FFu]++;
-        hist[5][(key >> 55) & 0x1FFu]++;
+        lo = std::min(lo, v[i]);
+        hi = std::max(hi, v[i]);
+        finite &= std::isfinite(v[i]);
     }
-    if (has_nan) {
-        for (int64_t i = 0; i < n; ++i) ord[i] = i;
-        std::stable_sort(ord.begin(), ord.end(), [v](int64_t a, int64_t b) {
-            return v[a] < v[b];
-        });
+    if (lo == hi && finite) {
+        for (int64_t i = 0; i < n; ++i)
+            ord[i] = i;
         return;
     }
-
-    sc.kb.resize((size_t)n);
-    sc.ib.resize((size_t)n);
-    uint64_t* src_k = ka;
-    uint64_t* dst_k = sc.kb.data();
-    int64_t* src_i = ia;
-    int64_t* dst_i = sc.ib.data();
-
-    const uint64_t un = static_cast<uint64_t>(n);
-    for (int pass = 0; pass < 6; ++pass) {
-        const int nb = BINS[pass];
-        uint64_t* h = hist[pass];
-        // Skip pass in O(1) if all n keys fall into a single radix bucket!
-        bool skip = false;
-        for (int b = 0; b < nb; ++b) {
-            if (h[b] == un) { skip = true; break; }
-            if (h[b] > 0) break;
-        }
-        if (skip) continue;
-
-        uint64_t sum = 0;
-        for (int b = 0; b < nb; ++b) {
-            const uint64_t c = h[b];
-            h[b] = sum;
-            sum += c;
-        }
-        const int sh = SHIFTS[pass];
-        const uint64_t mk = MASKS[pass];
-        for (int64_t i = 0; i < n; ++i) {
-            const uint64_t k = src_k[i];
-            const uint64_t pos = h[(k >> sh) & mk]++;
-            dst_k[pos] = k;
-            dst_i[pos] = src_i[i];
-        }
-        std::swap(src_k, dst_k);
-        std::swap(src_i, dst_i);
+    const double scale = static_cast<double>(UINT32_MAX) / (hi - lo);
+    if (!finite || !(scale > 0) || !std::isfinite(scale)) {
+        ordinary();
+        return;
     }
-    std::memcpy(ord.data(), src_i, (size_t)n * sizeof(int64_t));
+    sc.temp.resize(n);
+    sc.offsets.resize(lanes * stride);
+    auto *src = sc.temp.data();
+    auto *dst = ord.data();
+    auto *rows = sc.offsets.data();
+    // Signed 64-bit entries use the low word for the input position. The
+    // upper 32 bits are accessed as unsigned throughout.
+    for (int64_t i = 0; i < n; ++i) {
+        const auto code = static_cast<uint64_t>((v[i] - lo) * scale);
+        src[i] = static_cast<int64_t>((code << 32) | static_cast<uint64_t>(i));
+    }
+    for (int shift : {32, 43, 54}) {
+        const int mask = (1 << std::min(11, 64 - shift)) - 1;
+#if defined(_OPENMP) && (_OPENMP >= 201511)
+#pragma omp taskloop if (lanes > 1) grainsize(1)
+#endif
+        for (int64_t l = 0; l < lanes; ++l) {
+            auto *h = rows + stride * l;
+            std::fill(h, h + mask + 1, 0);
+            for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i)
+                ++h[(static_cast<uint64_t>(src[i]) >> shift) & mask];
+        }
+        int64_t off = 0;
+        for (int b = 0; b <= mask; ++b)
+            for (int64_t l = 0; l < lanes; ++l) {
+                auto &h = rows[l * stride + b];
+                auto c = h;
+                h = off;
+                off += c;
+            }
+#if defined(_OPENMP) && (_OPENMP >= 201511)
+#pragma omp taskloop if (lanes > 1) grainsize(1)
+#endif
+        for (int64_t l = 0; l < lanes; ++l) {
+            auto *h = rows + stride * l;
+            for (int64_t i = (n * l) / lanes; i < (n * (l + 1)) / lanes; ++i) {
+                auto x = src[i];
+                dst[h[(static_cast<uint64_t>(x) >> shift) & mask]++] = x;
+            }
+        }
+        std::swap(src, dst);
+    }
+    const auto less = [v](int64_t a, int64_t b) { return v[a] < v[b] || (v[a] == v[b] && a < b); };
+    for (int64_t a = 0; a < n;) {
+        int64_t b = a + 1;
+        const uint64_t u = static_cast<uint64_t>(src[a]) >> 32;
+        src[a] = static_cast<uint32_t>(src[a]);
+        bool asc = true;
+        while (b < n && (static_cast<uint64_t>(src[b]) >> 32) == u) {
+            src[b] = static_cast<uint32_t>(src[b]);
+            asc &= v[src[b - 1]] <= v[src[b]];
+            ++b;
+        }
+        if (!asc)
+            std::sort(src + a, src + b, less);
+        a = b;
+    }
 }
 
-static inline bool best_cut_1d_impl(
-    int64_t n,
-    const double* v,
-    std::vector<int64_t>& ord,
-    std::vector<double>& obj,
-    RadixScratch& rsc,
-    int64_t& t_out,
-    double& val_out
-) {
-    if (n < 2) return false;
+static inline bool best_cut_1d_impl(int64_t n, const double *v, std::vector<int64_t> &ord,
+                                    std::vector<double> &obj, RadixScratch &rsc, int64_t &t_out,
+                                    double &val_out) {
+    if (n < 2)
+        return false;
     radix_argsort_f64_impl(n, v, ord, rsc);
-    if (v[ord[n - 1]] == v[ord[0]]) return false;
+    if (v[ord[n - 1]] == v[ord[0]])
+        return false;
+    obj.resize(n);
+    double *sorted = obj.data();
+    const int64_t *index = ord.data();
+#if defined(_OPENMP) && (_OPENMP >= 201511)
+    const int lanes = rsc.lanes;
+#pragma omp taskloop if (lanes > 1) num_tasks(lanes)
+#endif
+    for (int64_t i = 0; i < n; ++i)
+        sorted[i] = v[index[i]];
     double mu = 0.0;
-    for (int64_t i = 0; i < n; ++i) mu += v[ord[i]];
+    for (int64_t i = 0; i < n; ++i)
+        mu += sorted[i];
     mu /= (double)n;
     double z2 = 0.0;
     for (int64_t i = 0; i < n; ++i) {
-        double z = v[ord[i]] - mu;
+        double z = sorted[i] - mu;
         z2 += z * z;
     }
-    if (z2 <= 0.0) return false;
-    obj.resize((size_t)(n - 1));
+    if (z2 <= 0.0)
+        return false;
     double s = 0.0;
     double omax = -std::numeric_limits<double>::infinity();
     double inv_n = 1.0 / (double)n;
     for (int64_t k = 0; k < n - 1; ++k) {
-        s += (v[ord[k]] - mu);
-        if (v[ord[k]] == v[ord[k + 1]]) {
+        s += (sorted[k] - mu);
+        if (sorted[k] == sorted[k + 1]) {
             obj[k] = -std::numeric_limits<double>::infinity();
         } else {
             double t = (double)(k + 1);
             double denom = t * ((double)n - t) * z2 * inv_n;
             double sc = (s * s) / denom;
             obj[k] = sc;
-            if (sc > omax) omax = sc;
+            if (sc > omax)
+                omax = sc;
         }
     }
-    if (!std::isfinite(omax)) return false;
+    if (!std::isfinite(omax))
+        return false;
     double thr = omax * (1.0 - 1e-12);
     int64_t best_k = -1;
     double best_dist = std::numeric_limits<double>::infinity();
@@ -2630,7 +2673,8 @@ static inline bool best_cut_1d_impl(
             }
         }
     }
-    if (best_k < 0) return false;
+    if (best_k < 0)
+        return false;
     t_out = best_k + 1;
     val_out = obj[best_k];
     return true;
@@ -2792,18 +2836,30 @@ ISOCLINE_API void proposals_search_batch_c(
     // Strictly deterministic OpenMP parallel evaluation of ALL n_dirs projection-pursuit paths!
     // Each path j starts from U_init[j], iterates exact 1D Ward cut + v = F @ (F^T @ y) until fixed point,
     // and evaluates exact LODO donor valley evidence.
-    #pragma omp parallel
+#ifdef _OPENMP
+    const int64_t available = omp_get_max_threads();
+    // Additional lanes distribute large individual sorts over spare cores.
+    const int lanes =
+        std::min<int64_t>(std::max<int64_t>(1, available / std::max<int64_t>(1, n_dirs)),
+                          std::max<int64_t>(1, n / (1 << 17)));
+    const int workers = std::max<int64_t>(1, std::min<int64_t>(n_dirs * lanes, available));
+#pragma omp parallel num_threads(workers)
+#endif
     {
-        std::vector<double> v_cur((size_t)n);
-        std::vector<int64_t> ord((size_t)n);
-        std::vector<double> obj((size_t)(n > 1 ? n - 1 : 1));
-        std::vector<double> fty((size_t)r_F);
-        std::vector<uint8_t> y_cur((size_t)n);
-        std::vector<uint8_t> y_prev((size_t)n);
+        std::vector<double> v_cur, obj, fty(r_F);
+        std::vector<int64_t> ord;
+        std::vector<uint8_t> y_cur, y_prev;
         RadixScratch rsc;
-
-        #pragma omp for schedule(dynamic, 1)
+#ifdef _OPENMP
+        #if defined(_OPENMP) && (_OPENMP >= 201511)
+    rsc.lanes = lanes;
+#else
+    rsc.lanes = 1;
+#endif
+#endif
+#pragma omp for schedule(dynamic, 1)
         for (int64_t j = 0; j < n_dirs; ++j) {
+            v_cur.resize(n);y_cur.resize(n);y_prev.resize(n);
             const double* u0 = U_init + (size_t)j * (size_t)n;
             std::copy(u0, u0 + n, v_cur.begin());
             bool has_prev = false;
@@ -3250,9 +3306,7 @@ ISOCLINE_API void pair1d_eb_qda_vote_c(
     const int8_t* active_k,   // (K,) 1 if active else 0
     int64_t* s_out            // (N,)
 ) {
-    const double eps_v = 1e-6;
     const double inv_dp = (d_perp > 0) ? (1.0 / (double)d_perp) : 0.0;
-    const double dp_d = (double)d_perp;
     #pragma omp parallel
     {
         std::vector<double> wins((size_t)K, 0.0);
@@ -3269,38 +3323,10 @@ ISOCLINE_API void pair1d_eb_qda_vote_c(
                 const int b = pair_b[q];
                 const double pv = p_row[q];
                 const double s2p = s2p_row ? s2p_row[q] : 0.0;
-                const double da = pv - mu_a[q];
-                const double db = pv - mu_b[q];
-                const double da_sq = da * da;
-                const double db_sq = db * db;
-                double dav = va_eff[q] + s2p;
-                if (dav < eps_v) dav = eps_v;
-                double dbv = vb_eff[q] + s2p;
-                if (dbv < eps_v) dbv = eps_v;
-                double ll_a = -0.5 * (da_sq / dav + std::log(dav));
-                double ll_b = -0.5 * (db_sq / dbv + std::log(dbv));
-                if (d_perp > 0) {
-                    double r2_a = d2_row[a] - da_sq;
-                    if (r2_a < 0.0) r2_a = 0.0;
-                    double r2_b = d2_row[b] - db_sq;
-                    if (r2_b < 0.0) r2_b = 0.0;
-                    double s2o = (s2_tot > s2p) ? ((s2_tot - s2p) * inv_dp) : 0.0;
-                    double doa = voa_eff[q] + s2o;
-                    if (doa < eps_v) doa = eps_v;
-                    double dob = vob_eff[q] + s2o;
-                    if (dob < eps_v) dob = eps_v;
-                    ll_a -= 0.5 * (r2_a / doa + dp_d * std::log(doa));
-                    ll_b -= 0.5 * (r2_b / dob + dp_d * std::log(dob));
-                }
-                const double diff_ll = ll_b - ll_a;
-                if (diff_ll > 0.0) {
-                    wins[(size_t)b] += 1.0;
-                } else if (diff_ll < 0.0) {
-                    wins[(size_t)a] += 1.0;
-                } else {
-                    wins[(size_t)a] += 0.5;
-                    wins[(size_t)b] += 0.5;
-                }
+                const EdgeQ rule{a, b, mu_a[q], mu_b[q], va_eff[q], vb_eff[q], voa_eff[q], vob_eff[q]};
+                const double vote_b = rule.compare(pv, s2p, s2_tot, d2_row, d_perp, inv_dp);
+                wins[(size_t)a] += 1.0 - vote_b;
+                wins[(size_t)b] += vote_b;
             }
             int best_k = 0;
             double best_score = -1e300;
@@ -3719,3 +3745,524 @@ extern "C" ISOCLINE_API void pql_worker_init_c() {
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif
+
+// Read-only typed views over private sparse row windows. The magnitude of
+// stride is the value width and its sign selects the column-index width.
+// Never reinterpret native integers as floats when widening an input.
+namespace {
+struct RowPage {
+    const int64_t *p;
+    const void *cols;
+    const void *counts;
+    int64_t stride;
+
+    template <class I, class X, class F> inline void consume(int64_t i, const F &cb) const {
+        const I *g = static_cast<const I *>(cols);
+        const X *x = static_cast<const X *>(counts);
+        for (auto z = p[i]; z < p[i + 1]; ++z)
+            cb(int64_t(g[z]), x[z]);
+    }
+    template <class F> inline void visit(int64_t i, const F &cb) const {
+        switch (stride) {
+        case 1:
+            consume<uint16_t, uint8_t>(i, cb);
+            break;
+        case 2:
+            consume<uint16_t, uint16_t>(i, cb);
+            break;
+        case 4:
+            consume<uint16_t, float>(i, cb);
+            break;
+        case 8:
+            consume<uint16_t, double>(i, cb);
+            break;
+        case -1:
+            consume<int32_t, uint8_t>(i, cb);
+            break;
+        case -2:
+            consume<int32_t, uint16_t>(i, cb);
+            break;
+        case -4:
+            consume<int32_t, float>(i, cb);
+            break;
+        case -8:
+            consume<int32_t, double>(i, cb);
+            break;
+        }
+    }
+};
+} // namespace
+
+extern "C" ISOCLINE_API void iso_window_project(int64_t n, int64_t width, const RowPage *page,
+                                                const int64_t *selected, const double *m,
+                                                double *out) {
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        const int64_t r = selected ? selected[i] : i;
+        double *z = out + i * width;
+        std::fill(z, z + width, 0.0);
+        page->visit(r, [&](int64_t g, double x) {
+            const auto *v = m + g * width;
+            for (int64_t b = 0; b < width; ++b)
+                z[b] += x * v[b];
+        });
+    }
+}
+
+// Append ascending strips, preserving the exact order of each row. A strip
+// consists of CSR rows from a contiguous interval of source columns.
+extern "C" ISOCLINE_API void iso_window_append(int64_t rows, int64_t bytes, const int64_t *ptr,
+                                               const int32_t *col, const char *val, int64_t *next,
+                                               int32_t *dest_col, char *dest_val) {
+    for (int64_t r = 0; r < rows; ++r) {
+        const size_t size = static_cast<size_t>(ptr[r + 1] - ptr[r]);
+        if (size == 0)
+            continue;
+        std::memcpy(dest_col + next[r], col + ptr[r], sizeof(int32_t) * size);
+        std::memcpy(dest_val + next[r] * bytes, val + ptr[r] * bytes, bytes * size);
+        next[r] += size;
+    }
+}
+
+// Each output channel belongs to one donor and each donor belongs to exactly
+// one thread. Flush at the same row boundaries as the sparse reference.
+extern "C" ISOCLINE_API void iso_window_moments(int64_t n, int64_t g, int64_t rows, int64_t don,
+                                                const RowPage *page, const int32_t *d,
+                                                const double *inv, const double *w, const double *wt,
+                                                double *mu, double *sq_w, double *sq_wt) {
+    std::vector<int64_t> pos(don + 1, 0), a(n);
+    for (int64_t r = 0; r < n; ++r)
+        if (d[r] >= 0)
+            pos[d[r] + 1]++;
+    for (int64_t j = 1; j <= don; ++j)
+        pos[j] += pos[j - 1];
+    auto next = pos;
+    for (int64_t r = 0; r < n; ++r)
+        if (d[r] >= 0)
+            a[next[d[r]]++] = r;
+#pragma omp parallel
+    {
+        std::vector<double> scratch(3 * g);
+#pragma omp for schedule(static)
+        for (int64_t j = 0; j < don; ++j) {
+            if (!rows) {
+                for (int64_t i = pos[j]; i < pos[j + 1]; ++i) {
+                    const int64_t r = a[i];
+                    page->visit(r, [&](int64_t b, double v) {
+                        const double x = v * inv[r], x2 = x * x;
+                        mu[j * g + b] += w[r] * x;
+                        sq_w[j * g + b] += w[r] * x2;
+                        sq_wt[j * g + b] += wt[r] * x2;
+                    });
+                }
+                continue;
+            }
+            double *m = scratch.data();
+            double *s = m + g;
+            double *t = s + g;
+            int64_t i = pos[j];
+            while (i < pos[j + 1]) {
+                const int64_t end = (a[i] / rows + 1) * rows;
+                std::fill(scratch.begin(), scratch.end(), 0.);
+                do {
+                    const int64_t r = a[i++];
+                    page->visit(r, [&](int64_t b, double v) {
+                        const double x = v * inv[r], x2 = x * x;
+                        m[b] += w[r] * x;
+                        s[b] += w[r] * x2;
+                        t[b] += wt[r] * x2;
+                    });
+                } while (i < pos[j + 1] && a[i] < end);
+#pragma omp simd
+                for (int64_t b = 0; b < g; ++b) {
+                    mu[j * g + b] += m[b];
+                    sq_w[j * g + b] += s[b];
+                    sq_wt[j * g + b] += t[b];
+                }
+            }
+        }
+    }
+}
+
+// A directed star is stored twice, once at each endpoint. All reductions keep
+// the original order across sparse entries. Processing the largest attainable
+// score at each step certifies a winner without a global transitivity assumption.
+namespace {
+template <class I, class X>
+int64_t star_winner(int64_t n, int64_t k, int64_t g, int64_t m, int64_t dp, int64_t offset,
+                    const int64_t *ptr, const I *ix, const X *x, const double *L, const double *stars,
+                    const double *P, const double *T, const double *D2, const int32_t *A,
+                    const int32_t *B, const double *par, const int8_t *active, int64_t *output) {
+    const double inv_dp = dp > 0 ? 1. / static_cast<double>(dp) : 0.;
+    std::vector<int64_t> lookup(k * k, -1), degree(k, 0);
+    std::vector<EdgeQ> q(m);
+    for (int64_t e = 0; e < m; ++e) {
+        const int a = A[e], b = B[e];
+        lookup[a * k + b] = lookup[b * k + a] = e;
+        degree[a]++;
+        degree[b]++;
+        q[e] = {
+            a, b, par[e], par[e + m], par[e + 2 * m], par[e + 3 * m], par[e + 4 * m], par[e + 5 * m]};
+    }
+    int64_t total_stars = 0;
+#pragma omp parallel reduction(+ : total_stars)
+    {
+        std::vector<double> score(k, 0.), sum(k, 0.);
+        std::vector<int64_t> left(k);
+#pragma omp for schedule(static)
+        for (int64_t i = 0; i < n; ++i) {
+            std::fill(score.begin(), score.end(), 0.);
+            left = degree;
+            const double *dist = D2 + i * k;
+            const double *p = P + i * m;
+            const int64_t row = i + offset;
+            const double inv = 1. / (L[i] * L[i]);
+            while (true) {
+                int64_t best = 0;
+                double max_possible = -1e300;
+                for (int64_t j = 0; j < k; ++j) {
+                    if (!active[j])
+                        continue;
+                    const double bound = (score[j] + left[j]) - 1e-12 * dist[j];
+                    if (bound > max_possible) {
+                        max_possible = bound;
+                        best = j;
+                    }
+                }
+                // The best upper bound is attained. No rival can outrank it,
+                // including one with equal score but an earlier feature index.
+                if (left[best] == 0) {
+                    output[i] = best;
+                    break;
+                }
+                total_stars++;
+                std::fill(sum.begin(), sum.end(), 0.);
+                const double *star = stars + best * g * k;
+                for (int64_t z = ptr[row]; z < ptr[row + 1]; ++z) {
+                    const double *coeff = star + static_cast<int64_t>(ix[z]) * k;
+                    const double val = static_cast<double>(x[z]);
+#pragma omp simd
+                    for (int64_t j = 0; j < k; ++j)
+                        sum[j] += val * coeff[j];
+                }
+                for (int64_t j = 0; j < k; ++j) {
+                    int64_t e = lookup[best * k + j];
+                    if (e < 0 || !left[j])
+                        continue;
+                    const EdgeQ &rule = q[e];
+                    const double b =
+                        rule.compare(p[e], std::max(sum[j] * inv, 0.), T[i], dist, dp, inv_dp);
+                    score[rule.a] += 1. - b;
+                    score[rule.b] += b;
+                    left[j]--;
+                }
+                left[best] = 0;
+            }
+        }
+    }
+    return total_stars;
+}
+} // namespace
+extern "C" ISOCLINE_API int64_t isocline_stars(int64_t n, int64_t k, int64_t g, int64_t m, int64_t dp,
+                                               int64_t offset, int64_t ib, int64_t xb,
+                                               const int64_t *ptr, const void *ix, const void *x,
+                                               const double *L, const double *stars, const double *P,
+                                               const double *T, const double *D2, const int32_t *A,
+                                               const int32_t *B, const double *par,
+                                               const int8_t *active, int64_t *output) {
+#define CALL(I, X)                                                                                   \
+    return star_winner(n, k, g, m, dp, offset, ptr, static_cast<const I *>(ix),                      \
+                       static_cast<const X *>(x), L, stars, P, T, D2, A, B, par, active, output)
+    if (xb <= 2) {
+        if (ib == 2) {
+            if (xb == 1) {
+                CALL(uint16_t, uint8_t);
+            }
+            CALL(uint16_t, uint16_t);
+        }
+        if (xb == 1) {
+            CALL(int32_t, uint8_t);
+        }
+        CALL(int32_t, uint16_t);
+    }
+    if (ib == 4) {
+        if (xb == 4) {
+            CALL(int32_t, float);
+        }
+        CALL(int32_t, double);
+    }
+    if (xb == 4) {
+        CALL(int64_t, float);
+    }
+    CALL(int64_t, double);
+#undef CALL
+}
+
+// Counts below the integral double boundary can be reduced in any order.
+// Pass 2 accumulates q and t in 64-bit unsigned integers (zero uint32 overflow on high-count
+// housekeeping genes at 1M+ cells) and guards all optional output pointers against NULL.
+extern "C" ISOCLINE_API void
+iso_reduce_counts(int64_t G, int64_t K, int64_t D, int64_t pass, int64_t span, int64_t start,
+                  int64_t low, const RowPage *pages, const int64_t *begin, const int64_t *rows,
+                  const double *ell, const double *L, const uint8_t *valid, uint32_t *C, double *Q,
+                  double *T, double *amp, int64_t *seen, int64_t *occ, double *rss) {
+    auto page = [&](int64_t i) -> const RowPage & { return pages[(start + i) / span - low]; };
+    if (!pass) {
+// Donor and stratum labels have been stably bucketed on entry.
+#pragma omp parallel
+        {
+            std::vector<uint64_t> s2(G), nnz(G);
+#pragma omp for schedule(dynamic, 1)
+            for (int64_t h = 0; h < K * D; h++) {
+                uint32_t *c = C + h * G;
+                for (int64_t z = begin[h]; z < begin[h + 1]; ++z) {
+                    int64_t i = rows[z];
+                    page(i).visit((start + i) % span, [&](int64_t g, uint64_t x) {
+                        c[g] += static_cast<uint32_t>(x);
+                        s2[g] += x * x;
+                        nnz[g]++;
+                    });
+                }
+            }
+            if (amp || seen) {
+#pragma omp critical(isocline_amp)
+                {
+                    if (amp) {
+                        for (int64_t g = 0; g < G; ++g)
+                            amp[g] += static_cast<double>(s2[g]);
+                    }
+                    if (seen) {
+                        for (int64_t g = 0; g < G; ++g)
+                            seen[g] += static_cast<int64_t>(nnz[g]);
+                    }
+                }
+            }
+        }
+    } else {
+        if (!valid)
+            return;
+#pragma omp parallel
+        {
+            std::vector<uint64_t> q(G), t(G);
+#pragma omp for schedule(dynamic, 1)
+            for (int64_t k = 0; k < K; ++k) {
+                double *r = rss ? (rss + k * G) : nullptr;
+                int64_t *n = occ ? (occ + k * G) : nullptr;
+                for (int64_t b = k * D; b < (k + 1) * D; ++b) {
+                    if (!valid[b] || begin[b] == begin[b + 1])
+                        continue;
+                    const double inv = 1.0 / L[b];
+                    const uint32_t *c = C + b * G;
+                    std::fill(q.begin(), q.end(), uint64_t(0));
+                    std::fill(t.begin(), t.end(), uint64_t(0));
+                    for (auto z = begin[b]; z < begin[b + 1]; ++z) {
+                        int64_t i = rows[z];
+                        const uint64_t l = static_cast<uint64_t>(ell[i]);
+                        page(i).visit((start + i) % span, [&](int64_t g, uint64_t x) {
+                            q[g] += x * x;
+                            t[g] += l * x;
+                            if (n)
+                                n[g]++;
+                        });
+                    }
+                    double *qout = Q ? (Q + b * G) : nullptr;
+                    double *tout = T ? (T + b * G) : nullptr;
+                    for (int64_t g = 0; g < G; ++g) {
+                        const double qd = static_cast<double>(q[g]);
+                        const double td = static_cast<double>(t[g]);
+                        if (qout)
+                            qout[g] += qd;
+                        if (tout)
+                            tout[g] += td;
+                        if (r)
+                            r[g] += qd - 2.0 * (static_cast<double>(c[g]) * inv) * td;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Nodes on one tree level have disjoint row sets. One column per node,
+// evaluated only on that node's rows and accumulated in canonical CSR order.
+extern "C" ISOCLINE_API void iso_level_contraction(int64_t n, int64_t g, const RowPage *page,
+                                                   const int32_t *column, const double *coef,
+                                                   double *out) {
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; ++i) {
+        int col = column[i];
+        if (col < 0)
+            continue;
+        const auto *a = coef + int64_t(col) * g;
+        double t = 0.;
+        page->visit(i, [&](int64_t j, uint64_t x) { t += x * a[j]; });
+        out[i] = t;
+    }
+}
+extern "C" ISOCLINE_API void iso_leaf_signal(int64_t g, int64_t k, int64_t span, int64_t start,
+                                             int64_t low, const RowPage *pages, const int64_t *begin,
+                                             const int64_t *rows, const double *weight, double *out) {
+#pragma omp parallel
+    {
+        std::vector<double> partial(g);
+#pragma omp for schedule(dynamic, 1)
+        for (int64_t j = 0; j < k; ++j) {
+            std::fill(partial.begin(), partial.end(), 0.);
+            for (int64_t z = begin[j]; z < begin[j + 1]; ++z) {
+                int64_t i = start + rows[z];
+                const auto &p = pages[i / span - low];
+                p.visit(i % span,
+                        [&](int64_t l, uint64_t x) { partial[l] += weight[i] * double(x); });
+            }
+            for (int64_t l = 0; l < g; ++l)
+                out[g * j + l] += partial[l];
+        }
+    }
+}
+
+namespace {
+// A frame stores at most one sparse row block of the reference algorithm.
+// The entire dependency chain runs down a lane, never across the eight axes.
+using Frame = void (*)(const RowPage &, int64_t, int64_t, int64_t, const double *, const double *,
+                       double *);
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#endif
+void frame_scalar(const RowPage &a, int64_t first, int64_t n, int64_t width, const double *w,
+                  const double *m, double *part) {
+    for (int64_t i = 0; i < n; ++i) {
+        double z[8] = {};
+        a.visit(first + i, [&](int64_t g, double x) {
+            for (int b = 0; b < width; ++b)
+                z[b] += x * m[g * width + b];
+        });
+        const double f = w[i] * w[i];
+        for (int b = 0; b < width; ++b)
+            z[b] *= f;
+        a.visit(first + i, [&](int64_t g, double x) {
+            for (int b = 0; b < width; ++b)
+                part[g * width + b] += x * z[b];
+        });
+    }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
+#if ISOCLINE_PAIRWISE_SIMD_DISPATCH
+// Keep multiplies and additions separate, like scipy's compressed sparse product.
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#pragma GCC target("avx2")
+template <class I, class X>
+static void gram4(const RowPage &a, int64_t first, int64_t n, int64_t width, const double *w,
+                  const double *m, double *part) {
+    auto ix = static_cast<const I *>(a.cols);
+    auto x = static_cast<const X *>(a.counts);
+    for (int64_t i = 0; i < n; ++i) {
+        auto p = a.p[first + i], q = a.p[first + i + 1];
+        __m256d r = _mm256_setzero_pd(), s = r;
+        for (auto u = p; u < q; ++u) {
+            const auto b = ix[u] * width;
+            auto v = _mm256_set1_pd(x[u]);
+            r = _mm256_add_pd(r, _mm256_mul_pd(v, _mm256_loadu_pd(m + b)));
+            if (width == 8)
+                s = _mm256_add_pd(s, _mm256_mul_pd(v, _mm256_loadu_pd(m + b + 4)));
+        }
+        const auto f = _mm256_set1_pd(w[i] * w[i]);
+        r = _mm256_mul_pd(r, f);
+        s = _mm256_mul_pd(s, f);
+        for (auto u = p; u < q; ++u) {
+            auto b = ix[u] * width;
+            auto v = _mm256_set1_pd(x[u]);
+            auto z = _mm256_loadu_pd(part + b);
+            _mm256_storeu_pd(part + b, _mm256_add_pd(z, _mm256_mul_pd(v, r)));
+            if (width == 8) {
+                z = _mm256_loadu_pd(part + b + 4);
+                _mm256_storeu_pd(part + b + 4, _mm256_add_pd(z, _mm256_mul_pd(v, s)));
+            }
+        }
+    }
+}
+#pragma GCC pop_options
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=off")
+#pragma GCC target("avx512f")
+template <class I, class X>
+static void gram8(const RowPage &a, int64_t first, int64_t n, int64_t width, const double *w,
+                  const double *m, double *part) {
+    auto ix = static_cast<const I *>(a.cols);
+    auto x = static_cast<const X *>(a.counts);
+    for (int64_t i = 0; i < n; ++i) {
+        auto p = a.p[first + i], q = a.p[first + i + 1];
+        __m512d r = _mm512_setzero_pd();
+        for (auto u = p; u < q; ++u) {
+            const auto b = ix[u] * width;
+            auto v = _mm512_set1_pd(x[u]);
+            r = _mm512_add_pd(r, _mm512_mul_pd(v, _mm512_loadu_pd(m + b)));
+        }
+        r = _mm512_mul_pd(r, _mm512_set1_pd(w[i] * w[i]));
+        for (auto u = p; u < q; ++u) {
+            auto b = ix[u] * width;
+            auto v = _mm512_set1_pd(x[u]);
+            const auto z = _mm512_loadu_pd(part + b);
+            _mm512_storeu_pd(part + b, _mm512_add_pd(z, _mm512_mul_pd(v, r)));
+        }
+    }
+}
+#pragma GCC pop_options
+#endif
+Frame pick_gram(int64_t width, int64_t stride) {
+    (void)width;
+    (void)stride;
+#if ISOCLINE_PAIRWISE_SIMD_DISPATCH
+    if (width == 4 || width == 8) {
+        const bool wide = (width == 8 && __builtin_cpu_supports("avx512f"));
+        if (!wide && !__builtin_cpu_supports("avx2"))
+            return frame_scalar;
+        if (stride == 1)
+            return wide ? gram8<uint16_t, uint8_t> : gram4<uint16_t, uint8_t>;
+        if (stride == 2)
+            return wide ? gram8<uint16_t, uint16_t> : gram4<uint16_t, uint16_t>;
+        if (stride == -1)
+            return wide ? gram8<int32_t, uint8_t> : gram4<int32_t, uint8_t>;
+        if (stride == -2)
+            return wide ? gram8<int32_t, uint16_t> : gram4<int32_t, uint16_t>;
+    }
+#endif
+    return frame_scalar;
+}
+} // namespace
+extern "C" ISOCLINE_API void iso_line_gram(int64_t frames, int64_t g, int64_t width,
+                                           int64_t init, int64_t reduce, const RowPage *pages,
+                                           const int64_t *spans, const double *w, const double *m,
+                                           double *part, double *result) {
+    const int64_t stride = g * width;
+#pragma omp parallel
+    {
+#pragma omp for schedule(static)
+        for (int64_t f = 0; f < frames; ++f) {
+            const int64_t w_off = spans[4 * f];
+            const int64_t p_row = spans[4 * f + 1];
+            const int64_t nrows = spans[4 * f + 2];
+            const int64_t pidx = spans[4 * f + 3];
+            auto *a = part + f * stride;
+            if (init)
+                std::fill(a, a + stride, 0.0);
+            if (nrows <= 0)
+                continue;
+            const auto &page = pages[pidx];
+            auto run = pick_gram(width, page.stride);
+            run(page, p_row, nrows, width, w + w_off, m, a);
+        }
+        if (reduce) {
+#pragma omp for schedule(static)
+            for (int64_t j = 0; j < stride; ++j) {
+                auto z = result[j];
+                for (int64_t f = 0; f < frames; ++f)
+                    z += part[f * stride + j];
+                result[j] = z;
+            }
+        }
+    }
+}

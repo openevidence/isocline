@@ -2,6 +2,18 @@
 
 All notable changes to Isocline (`isocline`).
 
+## [0.10.0] - 2026-12-25
+
+### Added
+- **Backed HDF5 sparse row-window streaming (`RowWindows`):** Streams backed `AnnData` gzip CSR and CSC matrices once through compact typed row pages (`uint16` columns for `G <= 65,536`, `uint8`/`uint16` UMI counts) with direct chunk-level deflate decompression, 1-pass banded CSC transpose, zero-copy empty-row views (`_RowWindowView`) that preserve exact arithmetic reduction order, 64-bit `uint64_t` Pass-2 moment accumulators, explicit `try/finally` `.close()` lifecycle cleanup, unallocated HDF5 chunk fallback, and up-front free-disk headroom checking (`17.1x` wall speedup and `6.7x` lower peak RAM on 1.1M x 20k gzip CSR; `193.7x` wall speedup on 50k x 10k gzip CSC; 100% bit-exact output parity).
+- **Exact lazy branch-and-bound QDA tournament (`_tournament.py` / `isocline_stars`):** Certifies the exact bit-identical nearest-leaf winner for `K >= 3` within a bounded 256 MiB scratch budget, chunk-slicing integer CSR inputs without full-matrix copies.
+- **3-pass 32-bit bucketed radix sort & `smyth_phipson_eb` unique-`df` lookup:** Cuts Ward sort scratch memory 3x (OpenMP 4.5 `taskloop` safely guarded with `_OPENMP >= 201511` for MSVC OpenMP 2.0 compatibility) and deduplicates homogeneous degrees of freedom before `chi2.ppf`/`f.ppf`.
+- **Behavioral regression suite:** Added 10 new behavioral regression tests across `tests/test_isocline.py`, `tests/test_windows.py`, and `tests/test_hollow.py` (`316/316` passing on Python 3.12 and Python 3.10, ASan/UBSan, GCC `-O3 -march=native` FMA, and Clang `-Wall -Wextra`).
+
+### Fixed
+- **Reference-level-invariant effective-donor support (`s_arm_inv`):** Projects the contrast orthogonal to the nuisance subspace at the observation level and aggregates positive/negative leverage sides per block on `block=` random-intercept designs, eliminating 3+ group reference-level drift (`Pancreas` 4-age `auto` `0.3044 -> 0.0000`; `strata_key` `0.9546 -> 0.000612`, where the residual `0.0006` is confined to a single non-converged gene in the joint global fit; 3/4-group bulk `0.32 -> 0.0000`) while preserving full power on partially paired repeated-measures designs.
+- **Cross-platform determinism & Windows accumulation safety:** Added `-ffp-contract=off` (`/fp:precise` on MSVC) to prevent FMA contraction drift on `-march=native` and ARM64 hosts, and enforced `dtype=np.float64` on `C.sum()` reductions to prevent `uint32` wraparound under Windows NumPy 1.x.
+
 ## [0.9.1] - 2026-12-25
 
 ### Changed
