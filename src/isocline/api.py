@@ -217,6 +217,8 @@ def bulk(
 ) -> IsoclineResult:
     """Zero-tuning bulk RNA-seq differential expression (exact N=D limit of Isocline).
 
+    DataFrame rows must have unique sample IDs. For repeated measures, use `block=`.
+
     Supports fixed-effect block-Schur paired/multi-timepoint designs (`block=`), exchangeable random-intercept
     repeated-measures designs (`block=` with between-block contrast), per-gene `offset` (e.g. tximport log-lengths),
     observation `weights` (e.g. quality weights), general linear contrasts `L @ beta = 0` or `("factor","B","C")`,
@@ -230,6 +232,9 @@ def bulk(
         if metadata.index.has_duplicates:
             dups = pd.Index(metadata.index[metadata.index.duplicated()]).unique().tolist()[:5]
             raise ValueError(f"metadata.index contains duplicate sample IDs: {dups}.")
+        if counts.index.has_duplicates:
+            dups = counts.index[counts.index.duplicated()].unique().tolist()[:5]
+            raise ValueError(f"counts.index contains duplicate sample IDs: {dups}.")
         sample_ids = list(counts.index)
         if not set(sample_ids).issubset(set(metadata.index)):
             missing = sorted(set(sample_ids) - set(metadata.index))[:5]
