@@ -747,8 +747,10 @@ constexpr int BLOCKS = 64;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpsabi"
 #endif
-#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__linux__)
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && defined(__linux__) && !defined(ISOCLINE_HALVES)
 #define LAW_SIMD __attribute__((target_clones("avx512f", "avx2", "default")))
+#elif defined(ISOCLINE_HALVES)
+#define LAW_SIMD __attribute__((target("avx2")))  // and nothing else for AVX2, so that all other code is the same in both libraries
 #else
 #define LAW_SIMD
 #endif
@@ -812,11 +814,66 @@ constexpr int W = 8;
 #endif
 #define LAW_INLINE static inline __attribute__((always_inline))
 #define LAW_MEMBER inline __attribute__((always_inline))
+typedef double H __attribute__((vector_size(32)));  // four numbers
+#ifdef ISOCLINE_HALVES
+// For processors with registers of four numbers (AVX2): compilers make poor code of a vector that fills two of them, and good code of two vectors. Values are the same to the last bit.
+typedef int64_t MH __attribute__((vector_size(32)));
+typedef uint64_t UH __attribute__((vector_size(32)));
+struct V {
+    H a, b;
+    LAW_MEMBER double& operator[](int i) { return reinterpret_cast<double*>(this)[i]; }
+    LAW_MEMBER double operator[](int i) const { return i < 4 ? a[i] : b[i - 4]; }
+};
+struct M { MH a, b; };
+LAW_INLINE H half(const double* p) { H h; std::memcpy(&h, p, sizeof(H)); return h; }
+LAW_INLINE V get(const double* p) { return {half(p), half(p + 4)}; }
+LAW_INLINE void put(double* p, V v) { std::memcpy(p, &v.a, sizeof(H)); std::memcpy(p + 4, &v.b, sizeof(H)); }
+[[maybe_unused]] LAW_INLINE V get(const float* p) {
+    typedef float F __attribute__((vector_size(16)));
+    F x, y;
+    std::memcpy(&x, p, sizeof(F)); std::memcpy(&y, p + 4, sizeof(F));
+    return {__builtin_convertvector(x, H), __builtin_convertvector(y, H)};
+}
+LAW_INLINE V all(double a) { const H h = {a, a, a, a}; return {h, h}; }
+#define LAW_OP(o) \
+    LAW_INLINE V operator o(V x, V y) { return {x.a o y.a, x.b o y.b}; } \
+    LAW_INLINE V operator o(V x, double y) { return {x.a o y, x.b o y}; } \
+    LAW_INLINE V operator o(double x, V y) { return {x o y.a, x o y.b}; }
+LAW_OP(+) LAW_OP(-) LAW_OP(*) LAW_OP(/)
+#undef LAW_OP
+LAW_INLINE V& operator+=(V& x, V y) { return x = x + y; }
+LAW_INLINE V& operator-=(V& x, V y) { return x = x - y; }
+LAW_INLINE V& operator*=(V& x, V y) { return x = x * y; }
+LAW_INLINE V operator-(V x) { return {-x.a, -x.b}; }
+LAW_INLINE M less(V x, V y) { return {x.a < y.a, x.b < y.b}; }
+LAW_INLINE V pick(M m, V x, V y) { return {m.a ? x.a : y.a, m.b ? x.b : y.b}; }
+LAW_INLINE H vexp(H x) {  // as for one number
+    const H low = {-700.0, -700.0, -700.0, -700.0};
+    x = x < low ? low : x;
+    const H t = x * 1.4426950408889634074 + 6755399441055744.0, n = t - 6755399441055744.0;
+    const H r = (x - n * 6.93147180369123816490e-01) - n * 1.90821492927058770002e-10;
+    H p = r * 2.5052108385441718775e-8 + 2.7557319223985890653e-7;
+    p = p * r + 2.7557319223985892511e-6; p = p * r + 2.4801587301587301566e-5;
+    p = p * r + 1.9841269841269841253e-4; p = p * r + 1.3888888888888889419e-3; p = p * r + 8.3333333333333332177e-3;
+    p = p * r + 4.1666666666666664354e-2; p = p * r + 1.6666666666666665741e-1; p = p * r + 0.5; p = p * r + 1.0; p = p * r + 1.0;
+    return (H)((UH)p + ((UH)t << 52));
+}
+LAW_INLINE H vlog(H x) {
+    const MH i = (MH)x, k = i - 0x3fe6a09e667f3bcdLL;
+    const MH e = (MH)(((UH)k ^ 0x8000000000000000ULL) >> 52) - 0x800, j = (MH)((UH)i - ((UH)e << 52));  // AVX2 cannot shift signed numbers of 64 bits
+    const H y = (H)j, d = (H)(e + 0x4338000000000000LL), z = (y - 1.0) / (y + 1.0), q = z * z;
+    H p = q * (1.0 / 17.0) + 1.0 / 15.0;
+    p = p * q + 1.0 / 13.0; p = p * q + 1.0 / 11.0; p = p * q + 1.0 / 9.0; p = p * q + 1.0 / 7.0; p = p * q + 0.2; p = p * q + 1.0 / 3.0; p = p * q + 1.0;
+    return (d - 6755399441055744.0) * 6.93147180559945309417e-01 + z * p * 2.0;
+}
+LAW_INLINE V vexp(V x) { return {vexp(x.a), vexp(x.b)}; }
+LAW_INLINE V vlog(V x) { return {vlog(x.a), vlog(x.b)}; }
+LAW_INLINE V vsqrt(V x) { V r; for (int i = 0; i < 4; ++i) { r.a[i] = std::sqrt(x.a[i]); r.b[i] = std::sqrt(x.b[i]); } return r; }
+#else
 typedef double V __attribute__((vector_size(8 * W)));
 typedef int64_t M __attribute__((vector_size(8 * W)));
 typedef uint64_t U __attribute__((vector_size(8 * W)));
 typedef float V4 __attribute__((vector_size(4 * W)));
-typedef double H __attribute__((vector_size(32)));  // four numbers
 [[maybe_unused]] LAW_INLINE V get(const float* p) { V4 v; std::memcpy(&v, p, sizeof(V4)); return __builtin_convertvector(v, V); }
 LAW_INLINE V all(double a) { V v; for (int i = 0; i < W; ++i) v[i] = a; return v; }
 LAW_INLINE M less(V a, V b) { return a < b; }
@@ -839,6 +896,7 @@ LAW_INLINE V vlog(V x) {
     return (d - 6755399441055744.0) * 6.93147180559945309417e-01 + z * p * 2.0;
 }
 LAW_INLINE V vsqrt(V x) { V r{}; for (int i = 0; i < W; ++i) r[i] = std::sqrt(x[i]); return r; }
+#endif
 #else
 #define LAW_INLINE static inline
 #define LAW_MEMBER inline
@@ -865,8 +923,10 @@ LAW_INLINE V vexp(V x) { for (int i = 0; i < W; ++i) x.a[i] = vexp(x.a[i]); retu
 LAW_INLINE V vlog(V x) { for (int i = 0; i < W; ++i) x.a[i] = vlog(x.a[i]); return x; }
 LAW_INLINE V vsqrt(V x) { for (int i = 0; i < W; ++i) x.a[i] = std::sqrt(x.a[i]); return x; }
 #endif
+#ifndef ISOCLINE_HALVES
 LAW_INLINE V get(const double* p) { V v; std::memcpy(&v, p, sizeof(V)); return v; }
 LAW_INLINE void put(double* p, V v) { std::memcpy(p, &v, sizeof(V)); }
+#endif
 LAW_INLINE V lesser(V a, V b) { return pick(less(a, b), a, b); }
 LAW_INLINE V larger(V a, V b) { return pick(less(a, b), b, a); }
 LAW_INLINE V vabs(V a) { return larger(a, -a); }
@@ -5712,7 +5772,11 @@ Frame pick_gram(int64_t width, int64_t stride) {
     (void)stride;
 #if ISOCLINE_PAIRWISE_SIMD_DISPATCH
     if (width == 4 || width == 8) {
+#ifdef ISOCLINE_HALVES
+        const bool wide = false;
+#else
         const bool wide = (width == 8 && __builtin_cpu_supports("avx512f"));
+#endif
         if (!wide && !__builtin_cpu_supports("avx2"))
             return frame_scalar;
         if (stride == 1)
@@ -6051,7 +6115,24 @@ struct Tally {
     }
 };
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(ISOCLINE_HALVES)
+LAW_SIMD static int64_t total(__m256i v) { int64_t x[4]; _mm256_storeu_si256(reinterpret_cast<__m256i*>(x), v); return x[0] + x[1] + x[2] + x[3]; }
+LAW_SIMD static Tally tally(int pitch, const uint8_t* l, const uint8_t* a, const uint8_t* b, const uint8_t* r) {
+    const __m256i zero = _mm256_setzero_si256(), one = _mm256_set1_epi8(1);
+    __m256i sum = zero, pos = zero, neg = zero, any = zero;
+    for (int d = 0; d < pitch; d += 32) {
+        const __m256i A = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + d)), B = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + d));
+        const __m256i L = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(l + d)), R = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r + d));
+        const __m256i M = _mm256_sub_epi8(B, A), m = _mm256_min_epu8(_mm256_sub_epi8(A, L), _mm256_sub_epi8(R, B)), up = _mm256_subs_epu8(m, M), down = _mm256_subs_epu8(M, m);
+        sum = _mm256_add_epi64(sum, _mm256_sad_epu8(up, zero));
+        pos = _mm256_add_epi64(pos, _mm256_sad_epu8(_mm256_min_epu8(up, one), zero));
+        neg = _mm256_add_epi64(neg, _mm256_sad_epu8(_mm256_min_epu8(down, one), zero));
+        any = _mm256_add_epi64(any, _mm256_sad_epu8(_mm256_min_epu8(_mm256_max_epu8(M, m), one), zero));
+    }
+    const int64_t p = total(pos), n = total(neg);
+    return Tally{total(sum), p, n, total(any) - p - n};
+}
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ISOCLINE_HALVES)
 __attribute__((target("avx512f,avx512bw,popcnt")))
 static Tally tally(int pitch, const uint8_t* l, const uint8_t* a, const uint8_t* b, const uint8_t* r) {
     const __m512i zero = _mm512_setzero_si512();
@@ -6086,7 +6167,7 @@ static int byte_pitch(int64_t n, const int32_t* d, int D) {
     if (D <= 0 || D > std::numeric_limits<int>::max() - 63 || n > (int64_t)D * UINT8_MAX) return 0;
     const int pitch = (D + 63) / 64 * 64;
     if (pitch > (int64_t)4 * D) return 0;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !defined(ISOCLINE_HALVES)
     if (!__builtin_cpu_supports("avx512bw") || !__builtin_cpu_supports("popcnt")) return 0;
 #endif
     static_assert(MOST > UINT8_MAX, "byte counts require an unscaled lookup");
@@ -6180,25 +6261,33 @@ struct Direction {
 };
 
 
+// Sums of products: eight sums side by side, what is left over goes to the first, and the eight are added up in order. Written out, since a last bit can tip a cut between states that are close to even:
+// left to compilers, the order follows the size of the registers.
 LAW_SIMD static void along(int64_t n, int p, const double* F, const double* v, double* x) {
     for (int64_t i = 0; i < n; ++i) {
-        const double* f = F + i * p; double s = 0.0;
-#if defined(_OPENMP) && (_OPENMP >= 201307)
-        #pragma omp simd reduction(+:s)
-#endif
-        for (int j = 0; j < p; ++j) s += f[j] * v[j];
-        x[i] = s;
+        const double* f = F + i * p;
+        V s = all(0.0);
+        int j = 0;
+        for (; j + W <= p; j += W) s += get(f + j) * get(v + j);
+        double o[W];
+        put(o, s);
+        for (; j < p; ++j) o[0] += f[j] * v[j];
+        for (j = 1; j < W; ++j) o[0] += o[j];
+        x[i] = o[0];
     }
 }
 
 LAW_SIMD static void apart(int64_t n, int p, const double* F, const double* f, double* x) {  // squared distances from f
     for (int64_t i = 0; i < n; ++i) {
-        const double* g = F + i * p; double s = 0.0;
-#if defined(_OPENMP) && (_OPENMP >= 201307)
-        #pragma omp simd reduction(+:s)
-#endif
-        for (int j = 0; j < p; ++j) s += (g[j] - f[j]) * (g[j] - f[j]);
-        x[i] = s;
+        const double* g = F + i * p;
+        V s = all(0.0);
+        int j = 0;
+        for (; j + W <= p; j += W) { const V e = get(g + j) - get(f + j); s += e * e; }
+        double o[W];
+        put(o, s);
+        for (; j < p; ++j) o[0] += (g[j] - f[j]) * (g[j] - f[j]);
+        for (j = 1; j < W; ++j) o[0] += o[j];
+        x[i] = o[0];
     }
 }
 

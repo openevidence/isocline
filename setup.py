@@ -1,6 +1,7 @@
 """Build script for Isocline's precompiled C++17+OpenMP native extension (with graceful pure-Python fallback)."""
 from __future__ import annotations
 import os
+import platform
 import sys
 import subprocess
 import tempfile
@@ -51,20 +52,28 @@ class OptionalBuildExt(build_ext):
                 elif self._supports_flag(self.compiler, "-pthread"):
                     args.append("-pthread")
                     links.append("-pthread")
-                ext.extra_compile_args = args
+                if sys.platform == "linux" and self._supports_flag(self.compiler, "-g0"):
+                    args.append("-g0")
+                    links.append("-s")  # no symbols for debuggers: a third of the size
+                ext.extra_compile_args = args + (["-DISOCLINE_HALVES"] if ext.name.endswith("_avx2") else [])
                 ext.extra_link_args = links
         super().build_extensions()
+
+    def build_extension(self, ext):
+        # Both libraries come from one source file: each needs a folder of its own for its object file
+        temp, self.build_temp = self.build_temp, os.path.join(self.build_temp, ext.name)
+        try:
+            super().build_extension(ext)
+        finally:
+            self.build_temp = temp
 
 
 ext_modules = []
 if os.environ.get("ISOCLINE_PURE_PYTHON") != "1":
-    ext_modules.append(
-        Extension(
-            "isocline._native",
-            sources=["src/isocline/_core_cpp.cpp"],
-            language="c++",
-        )
-    )
+    names = ["isocline._native"]
+    if sys.platform == "linux" and platform.machine() == "x86_64" and sys.maxsize > 2**32:
+        names.append("isocline._native_avx2")  # for processors without AVX-512; isocline._backends picks one when it loads
+    ext_modules += [Extension(name, sources=["src/isocline/_core_cpp.cpp"], language="c++") for name in names]
 
 setup(
     ext_modules=ext_modules,

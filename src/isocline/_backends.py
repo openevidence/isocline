@@ -29,6 +29,7 @@ def force_numpy_backend(active: bool = True):
     finally:
         _NUMPY_ONLY.active = prev
 _CPP_TRIED = False
+_AVX2 = ("-DISOCLINE_HALVES",)  # as in setup.py
 
 
 def _find_cxx_compilers() -> list[str]:
@@ -237,6 +238,17 @@ def _configure_c_abi(lib):
     return lib
 
 
+def _halves() -> bool:
+    """Whether the library for AVX2 is the one to load: an x86 processor under Linux that has AVX2 and not AVX-512. Both libraries give the same numbers to the last bit; ISOCLINE_NO_AVX512=1 takes
+    it on any processor with AVX2, for tests."""
+    try:
+        with open("/proc/cpuinfo") as f:
+            flags = next((line.split(":", 1)[1].split() for line in f if line.startswith("flags")), [])
+    except OSError:
+        return False
+    return "avx2" in flags and ("avx512f" not in flags or os.environ.get("ISOCLINE_NO_AVX512") == "1")
+
+
 def _load_cpp_lib():
     if getattr(_NUMPY_ONLY, 'active', False):
         return None
@@ -247,8 +259,10 @@ def _load_cpp_lib():
 
     here = os.path.dirname(os.path.abspath(__file__))
 
-    # 1. Prefer prebuilt native wheel extension (_native*.so / .pyd / .dylib) if shipped
-    for pat in ("_native*.so", "_native*.pyd", "_native*.dylib"):
+    halves = _halves()
+
+    # 1. Prefer a prebuilt native extension if shipped: _native_avx2 where that is the one for this processor, else _native
+    for pat in (*(("_native_avx2.*so",) if halves else ()), "_native.*so", "_native.*pyd", "_native*.dylib"):
         matches = sorted(glob.glob(os.path.join(here, pat)))
         for mp in matches:
             try:
@@ -277,7 +291,7 @@ def _load_cpp_lib():
 
     for cxx in compilers:
         cxx_tag = hashlib.sha256(cxx.encode("utf-8")).hexdigest()[:8]
-        cand_so = os.path.join(cache, f"libisocline_v031_{src_hash}_{cxx_tag}.so")
+        cand_so = os.path.join(cache, f"libisocline_v031_{src_hash}_{cxx_tag}{'_avx2' if halves else ''}.so")
         if os.path.exists(cand_so):
             so_path = cand_so
             break
@@ -287,7 +301,7 @@ def _load_cpp_lib():
         sib_lib = os.path.abspath(os.path.join(cxx_dir, "..", "lib"))
         rpath_flags = [f"-Wl,-rpath,{sib_lib}", f"-L{sib_lib}"] if os.path.isdir(sib_lib) else []
         for omp_flags in (["-fopenmp"], []):
-            cmd = [cxx, "-O3", "-std=c++17", "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", *omp_flags, "-shared", "-fPIC", cpp_path, "-o", tmp_so, *rpath_flags]
+            cmd = [cxx, "-O3", "-std=c++17", "-fno-math-errno", "-fno-trapping-math", "-ffp-contract=off", *(_AVX2 if halves else ()), *omp_flags, "-shared", "-fPIC", cpp_path, "-o", tmp_so, *rpath_flags]
             try:
                 subprocess.run(cmd, check=True, capture_output=True)
                 os.replace(tmp_so, cand_so)

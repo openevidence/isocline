@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.6.2] — 2027-01-01
+
+### Fixed
+- **Two to four times faster on processors without AVX-512,** such as AMD EPYC before the fourth generation and most Intel laptops and desktops. The kernels work on eight numbers at a time, and compilers make poor code of that where registers hold four. Linux wheels now bring a second library for these processors, chosen when Isocline loads. Every result is the same to the last bit. Seconds on four physical cores (8 threads) of an AMD EPYC 9B14 with AVX-512 switched off:
+
+| Cells in memory | 1.6.1 | 1.6.2 | 1.6.2 with AVX-512 |
+|---|---:|---:|---:|
+| Lupus blood, 1.26 million | 689 | 177 | 157 |
+| Three copies of it, 3.8 million | 4,546 | 1,063 | 944 |
+| Human lung, 585,000 | 778 | 231 | 208 |
+| Two copies of it, 1.17 million | 3,518 | 1,016 | 854 |
+| Mouse pancreas, 302,000 | 455 | 130 | 114 |
+| Human gut, 47,000 | 43.5 | 19.8 | 18.6 |
+| COVID-19 blood, 45,000 | 44.8 | 16.0 | 15.1 |
+| Interferon-treated blood, 24,000 | 11.3 | 5.6 | 5.4 |
+
+- **Results no longer depend on the processor.** Two sums in the search for cell states were added up in an order that followed the size of the registers, and a last bit can tip a cut that is close to even. In one of these eight cohorts (two copies of human lung), 1.6.1 found 56 states and 4,192 genes with AVX-512, and 55 states and 4,023 genes without. The order is now fixed to the one used with AVX-512, so results there do not change; elsewhere (macOS, Windows, processors without AVX-512) such cuts may.
+
+### Changed
+- With AVX-512, results are unchanged and speed is the same within 4%.
+- Linux wheels shrink from 6.1 to 2.2 MB: they no longer carry symbols for debuggers.
+- macOS and Windows wheels have no second library.
+
 ## [1.6.1] — 2027-01-01
 
 Compared with 1.6.0 on identical Google Cloud machines (16 vCPUs), one workload per machine.

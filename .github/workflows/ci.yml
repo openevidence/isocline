@@ -18,6 +18,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: pip install -e ".[dev]" build twine
       - run: pytest -v
+      - name: Tests as on a processor without AVX-512
+        env:
+          ISOCLINE_NO_AVX512: "1"
+        run: pytest -q
       - run: python -W error -m build && twine check --strict dist/*
 
   native-cross-platform:
