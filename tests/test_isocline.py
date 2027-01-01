@@ -3368,7 +3368,7 @@ def test_v070_r4_all_cpp_exports_ctypes_abi_exact():
         raise AssertionError(f"Unhandled scalar type: {p}")
 
     for ret_str, name, args_str in decls:
-        if sys.platform == "win32" and name == "iso_chunk_slice":
+        if sys.platform == "win32" and name in ("iso_chunk_slice", "iso_chunk_whole"):
             continue
         assert hasattr(lib, name), f"Missing symbol {name}"
         fn = getattr(lib, name)

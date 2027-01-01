@@ -13,7 +13,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from ._backends import _arguments, _RowPage
-from .math_core import canonicalize_sparse_checked, read_rows
+from .math_core import canonicalize_sparse_checked, iter_row_chunks, read_rows
 
 # In units of records, not a statistical condition. Leave room to decode one
 # page, several sparse products and the accumulator alongside the active page.
@@ -279,12 +279,14 @@ class RowWindows:
 
     ndim = 2
 
-    def __init__(self, source, size, lib, major, *, skip_fast=False, temp_dir=None):
+    def __init__(self, source, size, lib, major, *, skip_fast=False, temp_dir=None, entries=None):
         self.source = source
         self.shape, self.dtype = source.shape, np.dtype(source.dtype)
         n, g = self.shape
-        size_expected = n if source.format == "csr" else g
-        if (
+        made = major is None  # rows that are made when asked for (see read_once); entries: how many they hold at most
+        layout = "csr" if made else source.format
+        size_expected = n if layout == "csr" else g
+        if not made and (
             major.shape != (size_expected + 1,)
             or major[0] != 0
             or (np.diff(major) < 0).any()
@@ -292,9 +294,9 @@ class RowWindows:
             or len(source.group["indices"]) < major[-1]
         ):
             raise ValueError("inconsistent sparse matrix dimensions")
-        nnz_total = int(major[-1])
+        nnz_total = int(entries if made else major[-1])
         self._temp_dir = os.fspath(temp_dir) if temp_dir is not None else None
-        if not _has_disk_headroom(nnz_total, source.format != "csr", self.dtype.itemsize, temp_dir=self._temp_dir):
+        if not _has_disk_headroom(nnz_total, layout != "csr", self.dtype.itemsize, temp_dir=self._temp_dir):
             raise OSError("insufficient temporary disk headroom for RowWindows spill")
         self.lib = lib
         self.short = g <= 1 + np.iinfo(np.uint16).max
@@ -314,7 +316,11 @@ class RowWindows:
         self._last, self._cache = None, None
         self._used_fast_csr = False
         try:
-            if source.format == "csr":
+            if made:
+                for _, _, a in iter_row_chunks(source, self.span):
+                    a = a if sp.issparse(a) else sp.csr_matrix(a)
+                    self._put(a.indptr, a.indices, a.data)
+            elif layout == "csr":
                 if skip_fast or not self._build_fast_csr(source, major):
                     for a in _sparse_pages(source, major, self.span, lib.pql_workers_c()):
                         # Accept int64 promotion from canonicalize_sparse_checked on unsorted narrow-int chunks
@@ -1044,10 +1050,12 @@ class _RowWindowView(RowWindows):
 
 
 def _available():
-    """Physical memory headroom in bytes, respecting Linux cgroup memory limits."""
+    """Memory that can be had in bytes, within the limit of a Linux container. What only caches files counts as free: it makes way."""
     from pathlib import Path
     try:
         limit = os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+        with open("/proc/meminfo") as f:
+            limit = max([limit] + [1024 * int(line.split()[1]) for line in f if line.startswith("MemAvailable:")])
     except (AttributeError, ValueError, OSError):
         limit = 0
         if os.name == "posix":
@@ -1062,12 +1070,13 @@ def _available():
         if limit <= 0:
             return 0
     root = Path("/sys/fs/cgroup")
-    for cap, used in (("memory.max", "memory.current"), ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes")):
+    for cap, used, stat in (("memory.max", "memory.current", "memory.stat"), ("memory/memory.limit_in_bytes", "memory/memory.usage_in_bytes", "memory/memory.stat")):
         if (root / cap).is_file():
             try:
                 m = (root / cap).read_text().strip()
                 if m != "max":
-                    limit = min(limit, int(m) - int((root / used).read_text().strip()))
+                    files = [int(line.split()[1]) for line in (root / stat).read_text().splitlines() if line.startswith("inactive_file ")]
+                    limit = min(limit, int(m) - int((root / used).read_text().strip()) + sum(files))
             except (OSError, ValueError):
                 pass
     return max(0, int(limit))
@@ -1148,6 +1157,92 @@ class _ResidentRows(RowWindows):
     def close(self):
         self._cache = None
         self._last = None
+
+
+ROOM = 3  # times the size of a matrix that has to be free before it is read whole: once for itself, once for a change of scale or layout, once for the analysis
+
+
+def _entries(Y):
+    """Entries that a matrix on disk stores, or the matrix that it is made from; None if that is not known before it is read."""
+    while Y is not None and not isinstance(Y, RowWindows) and getattr(Y, "group", None) is None:
+        Y = getattr(Y, "_base", None)
+    if isinstance(Y, RowWindows):
+        return sum(int(page[1][-1]) for page in Y._pages)
+    try:
+        return None if Y is None else int(Y.group["indptr"][-1])
+    except (KeyError, TypeError, IndexError):
+        return None
+
+
+def _whole(vector, n, kind):
+    """The n entries of a vector on disk. Deflated chunks of an ordinary HDF5 file are inflated side by side."""
+    from ._backends import _load_cpp_lib
+
+    lib, out = _load_cpp_lib(), np.empty(n, kind)
+    if vector.shape[0] < n:
+        raise ValueError("inconsistent sparse matrix dimensions")
+    if n and vector.dtype == kind and hasattr(lib, "iso_chunk_whole"):
+        try:
+            plan = _chunk_map(vector, n)
+            if plan is not None:
+                fd, run, most, where = plan
+                _keep, decoder = _load_inflater()
+                if not lib.iso_chunk_whole(ctypes.addressof(decoder), fd, n, run, out.itemsize, most, where.ctypes.data_as(ctypes.POINTER(ctypes.c_int64)), out.ctypes.data):
+                    return out
+        except (ImportError, AttributeError, TypeError, RuntimeError, OSError):  # not such a file, say Zarr
+            pass
+    for a in range(0, n, 4 * _PAGE):
+        out[a:a + 4 * _PAGE] = vector[a:min(n, a + 4 * _PAGE)]
+    return out
+
+
+def in_memory(Y, chunk_size):
+    """A matrix on disk, read once and whole, as a sparse matrix; None if memory has no ROOM for that. An analysis goes through its matrix a hundred times and more, and each time from disk every row is
+    decoded again."""
+    columns = getattr(Y, "_idx", None)  # chosen columns of a matrix on disk: they are taken in memory
+    base = Y if columns is None else Y._base
+    if isinstance(Y, np.ndarray) or sp.issparse(Y) or len(getattr(Y, "shape", ())) != 2 or not all(Y.shape):
+        return None
+    kind, (n, g), most, nnz = np.dtype(getattr(base, "dtype", np.float32)), base.shape, _available() // ROOM, _entries(base)
+    if kind.kind not in "fiu" or not kind.isnative:
+        return None
+    value = np.dtype(np.float32) if kind == np.float16 else kind
+    wide = np.dtype(np.int64 if max(n * g if nnz is None else nnz, g) > np.iinfo(np.int32).max else np.int32)
+    each = value.itemsize + wide.itemsize
+    if nnz is None:  # a dense array, or a layout that does not tell: its rows are gathered as long as there is room
+        parts, got = [], 0
+        for _, _, block in iter_row_chunks(base, min(chunk_size, max(1, _PAGE // g))):
+            block = block if sp.issparse(block) else sp.csr_matrix(block)
+            got += block.nnz
+            if got * each > most:
+                return None
+            parts.append(block)
+        out = sp.vstack(parts, format="csr")
+    elif nnz * each > most:
+        return None
+    elif getattr(base, "format", None) != "csr":
+        out = base.to_memory()
+    else:
+        ptr = np.asarray(base.group["indptr"][:], dtype=np.int64)
+        data, index = _whole(base.group["data"], nnz, value), _whole(base.group["indices"], nnz, wide)
+        if len(ptr) != n + 1 or ptr[0] or (np.diff(ptr) < 0).any() or nnz and (index.min() < 0 or index.max() >= g):
+            raise ValueError("inconsistent sparse matrix dimensions")
+        out = sp.csr_matrix((n, g), dtype=value)  # the constructor would copy
+        out.data, out.indices, out.indptr = data, index, ptr.astype(wide)
+    return out if columns is None else out[:, columns]
+
+
+def read_once(Y, chunk_size, temp_dir=None):
+    """Rows that are made from a matrix on disk whenever they are asked for (counts taken back from logs, chosen columns): made once, and kept in a file of pages. The same Y if that is not possible."""
+    from ._backends import _load_cpp_lib
+
+    lib, nnz = _load_cpp_lib(), _entries(Y)
+    if isinstance(Y, (np.ndarray, RowWindows)) or sp.issparse(Y) or lib is None or not hasattr(lib, "iso_window_project") or not nnz or not _has_disk_headroom(nnz, False, np.dtype(Y.dtype).itemsize, temp_dir=temp_dir):
+        return Y
+    try:
+        return RowWindows(Y, chunk_size, lib, None, temp_dir=temp_dir, entries=nnz)
+    except (TypeError, ValueError, OSError):
+        return Y
 
 
 def row_windows(Y, chunk_size, native=True, temp_dir=None):

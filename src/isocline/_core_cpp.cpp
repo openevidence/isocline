@@ -5177,11 +5177,16 @@ LAW_SIMD static void normals(const uint64_t* key, int m, double* out) {
 }
 
 // Of W directions u (n q x W): the size of every state's score at radius one, in places of the tables (a, n x W), and the density they have in the mixture that law_sum_indexed_c draws from.
+// tilt: theta w of every state where the last axis has given way to tilted noise, or null.
 LAW_SIMD static void facing(int n, int M, const int* rank, const double* Q, const double* alike, const double* far, const double* thin, double everywhere, double inv, const double* u,
-                            double* a, double* density) {
-    V d = all(everywhere);
+                            const double* tilt, double* a, double* density) {
+    V d = all(everywhere), less = all(1.0);
     for (int k = 0; k <= n; ++k) {
         V p2 = all(0.0);
+        if (tilt && k == n) {
+            d += all(thin[k]) * vexp(lesser(vlog(larger(less, all(1e-300))) * all(-0.5 * M), all(700.0)));
+            break;
+        }
         for (int e = 0; e < rank[k]; ++e) {
             const double* v = u + (size_t)(e * n) * W;
             V pr = all(0.0);
@@ -5193,10 +5198,142 @@ LAW_SIMD static void facing(int n, int M, const int* rank, const double* Q, cons
             p2 += pr * pr;
         }
         if (k < n) put(a + (size_t)k * W, vsqrt(p2) * all(inv));
+        if (tilt) less -= p2 * all(tilt[k]);
         if (thin[k] > 0.0) d += all(thin[k]) * vexp(lesser(vlog(all(1.0) - p2 * all(1.0 - 1.0 / (far[k] * far[k]))) * all(-0.5 * M), all(700.0)));
     }
     put(density, d);
 }
+
+// Normal noise under which the evidence of a gene's n states comes to `target` on average (see evidence._tilted, which explains it): for every tested coefficient e, which the first with[e] states
+// have, the scores of the states are z = Q x (Q: n x n lower triangle, or null for the identity), and x gets precision I - theta Q' w Q, whose Cholesky factor is row by row in L.
+struct Tilted {
+    std::vector<double> L, S, Y, v, w, x, y;
+    double theta = 0.0, mass = 0.0;
+
+    void room(int n, int q, bool full) { const size_t m = full ? (size_t)n * n : (size_t)n; L.resize(m * q); S.resize(m * q); Y.resize(full ? m : 0); for (auto* a : {&v, &w, &x, &y}) a->resize(n); }
+
+    // Factors for theta, variance v of every state's score, and the mean sum: infinite beyond the last theta.
+    LAW_SIMD double at(double th, int n, int q, const double* Q, const int* with) {
+        std::fill_n(v.data(), n, 0.0);
+        for (int e = 0; e < q; ++e) {
+            if (!Q) {
+                for (int i = 0; i < n; ++i) {
+                    const double p = 1.0 - th * S[(size_t)e * n + i];
+                    if (!(p > 0.0)) return std::numeric_limits<double>::infinity();
+                    L[(size_t)e * n + i] = std::sqrt(p);
+                    if (i < with[e]) v[i] += 1.0 / p;
+                }
+                continue;
+            }
+            const double* s = &S[(size_t)e * n * n];
+            double *l = &L[(size_t)e * n * n], *t = Y.data();  // the factor by rows; t: by columns while it is made, then L^-1 Q'
+            for (int i = 0; i < n; ++i) {
+                double* r = l + (size_t)i * n;
+                for (int j = 0; j < i; ++j) r[j] = -th * s[(size_t)i * n + j];
+                double p = 1.0 - th * s[(size_t)i * n + i];
+                for (int j = 0; j < i; ++j) {
+                    const double* down = t + (size_t)j * n;
+                    const double f = r[j] / down[j];
+                    r[j] = f;
+                    for (int k = j + 1; k < i; ++k) r[k] -= f * down[k];
+                    p -= f * f;
+                }
+                if (!(p > 0.0)) return std::numeric_limits<double>::infinity();
+                r[i] = std::sqrt(p);
+                for (int j = i + 1; j < n; ++j) r[j] = 0.0;
+                for (int j = 0; j <= i; ++j) t[(size_t)j * n + i] = r[j];
+            }
+            for (int i = 0; i < n; ++i) {
+                double* o = t + (size_t)i * n;
+                const double* r = l + (size_t)i * n;
+                for (int j = 0; j < n; ++j) o[j] = j >= i ? Q[(size_t)j * n + i] : 0.0;
+                for (int k = 0; k < i; ++k) { const double f = r[k]; const double* p = t + (size_t)k * n; for (int j = 0; j < n; ++j) o[j] -= f * p[j]; }
+                const double f = 1.0 / r[i];
+                for (int j = 0; j < n; ++j) o[j] *= f;
+                for (int j = 0; j < with[e]; ++j) v[j] += o[j] * o[j];
+            }
+        }
+        double f = 0.0;
+        for (int i = 0; i < n; ++i) f += w[i] * v[i];
+        return 0.5 * f;
+    }
+
+    LAW_SIMD void find(int n, int q, const double* Q, const int* with, const float* const* root, const double* pos, int np, int Z, double inv, double target, int turns, int steps) {
+        room(n, q, Q != nullptr);
+        std::fill_n(w.data(), n, 1.0);
+        for (int turn = 0; ; ++turn) {
+            double f0 = 0.0;
+            for (int e = 0; e < q; ++e) {
+                if (!Q) { for (int i = 0; i < n; ++i) { S[(size_t)e * n + i] = i < with[e] ? w[i] : 0.0; f0 += S[(size_t)e * n + i]; } continue; }
+                double* s = &S[(size_t)e * n * n];
+                std::fill_n(s, (size_t)n * n, 0.0);
+                for (int k = 0; k < with[e]; ++k) {
+                    const double* r = Q + (size_t)k * n;
+                    for (int i = 0; i <= k; ++i) { const double f = w[k] * r[i]; double* o = s + (size_t)i * n; for (int j = 0; j <= k; ++j) o[j] += f * r[j]; f0 += f * r[i]; }
+                }
+            }
+            f0 *= 0.5;
+            const auto times = [&]() {
+                if (!Q) { for (int i = 0; i < n; ++i) y[i] = S[i] * x[i]; return; }
+                std::fill_n(y.data(), n, 0.0);
+                for (int i = 0; i < n; ++i) { const double f = x[i]; const double* s = &S[(size_t)i * n]; for (int j = 0; j < n; ++j) y[j] += f * s[j]; }
+            };
+            int widest = 0;
+            for (int i = 1; i < n; ++i) if (S[Q ? (size_t)i * n + i : i] > S[Q ? (size_t)widest * n + widest : widest]) widest = i;
+            for (int j = 0; j < n; ++j) x[j] = (Q ? S[(size_t)widest * n + j] : j == widest ? S[j] : 0.0) + S[Q ? (size_t)j * n + j : j];
+            for (int i = 0; i < 32; ++i) {  // the largest eigenvalue (the first coefficient has all states), from below
+                times();
+                double s = 0.0;
+                for (int j = 0; j < n; ++j) s += y[j] * y[j];
+                s = 1.0 / std::max(std::sqrt(s), 1e-300);
+                for (int j = 0; j < n; ++j) x[j] = y[j] * s;
+            }
+            times();
+            double top = 0.0;
+            for (int j = 0; j < n; ++j) top += x[j] * y[j];
+            top = std::max(top, 1e-300);
+            theta = 0.0;
+            if (f0 < target) {
+                double low = 0.0, high = 1.0 / top, last = 0.0, was = f0, near = target - f0, th = std::max(1.0 - 0.5 * top / std::max(target - f0 + 0.5 * top, 1e-300), 0.0) / top * (1.0 - 1e-9);
+                for (int i = 0; i < steps; ++i) {  // one over the sum is close to a line in theta
+                    const double f = at(th, n, q, Q, with);
+                    double step;
+                    if (std::fabs(f - target) < near) { theta = th; near = std::fabs(f - target); }
+                    if (f <= target) {
+                        low = th;
+                        const double slope = th > last && f > was ? (1.0 / was - 1.0 / f) / (th - last) : 0.0;
+                        last = th; was = f;
+                        step = slope > 0.0 ? th + (1.0 / f - 1.0 / target) / slope : high;
+                    } else {
+                        high = th;
+                        step = std::isfinite(f) ? low + (th - low) * (1.0 / was - 1.0 / target) / std::max(1.0 / was - 1.0 / f, 1e-300) : high;
+                    }
+                    th = low < step && step < high ? step : 0.5 * (low + high);
+                }
+            }
+            at(theta, n, q, Q, with);
+            if (turn == turns - 1) break;
+            for (int i = 0; i < n; ++i) {
+                const double z = std::min(std::sqrt(v[i]) * inv, np - 1.000001);
+                const int k = (int)z;
+                const double p = pos[k] + (z - k) * (pos[k + 1] - pos[k]);
+                const int j = std::min((int)p, Z - 2);
+                const double r = root[i][j] + (p - j) * ((double)root[i][j + 1] - root[i][j]);
+                w[i] = 0.5 * w[i] + r * r / std::max(v[i], 1e-300);
+            }
+        }
+        mass = -theta * target;
+        for (int e = 0; e < q; ++e) for (int i = 0; i < n; ++i) mass -= std::log(Q ? L[(size_t)e * n * n + (size_t)i * n + i] : L[(size_t)e * n + i]);
+        for (int i = 0; i < n; ++i) w[i] *= theta;
+    }
+
+    // Standard noise x of coefficient e (n) becomes tilted noise: the solution of L' y = x takes its place.
+    LAW_SIMD void bend(int n, int e, bool full, double* z) const {
+        if (!full) { for (int i = 0; i < n; ++i) z[i] /= L[(size_t)e * n + i]; return; }
+        const double* l = &L[(size_t)e * n * n];
+        for (int i = n - 1; i >= 0; --i) { const double* r = l + (size_t)i * n; const double f = z[i] / r[i]; z[i] = f; for (int k = 0; k < i; ++k) z[k] -= f * r[k]; }
+    }
+};
 }  // namespace law
 
 // Mean over genes of P(evidence >= T), T rising. E, lP: evidence and log null probability along each gene's grid of effects; E rises, lP falls.
@@ -6065,53 +6202,82 @@ LAW_SIMD static void apart(int64_t n, int p, const double* F, const double* f, d
     }
 }
 
-LAW_SIMD static void outer(int64_t n, int p, const double* Z, const int64_t* row, const double* c, double* sum, double* square) {  // sums of rows less c, and of their products (upper half)
-    std::vector<double> y((size_t)p);
-    for (int64_t i = 0; i < n; ++i) {
-        const double* z = Z + row[i] * p;
-        for (int j = 0; j < p; ++j) { y[j] = z[j] - c[j]; sum[j] += y[j]; }
-        for (int j = 0; j < p; ++j) {
-            const double a = y[j]; double* s = square + (size_t)j * p;
-#if defined(_OPENMP) && (_OPENMP >= 201307)
-            #pragma omp simd
-#endif
-            for (int k = j; k < p; ++k) s[k] += a * y[k];
-        }
+// Products of long tables by tiles that fit the cache: sixteen columns at a time of the second factor lie together in a strip, and four rows of the product are added up in registers.
+constexpr int STRIP = 2 * W;
+LAW_SIMD static void tile(int64_t n, const double* const* left, int step, const double* strip, double* const* out) {
+    const double *a = left[0], *b = left[1], *c = left[2], *d = left[3];
+    V a0 = all(0.0), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
+    for (int64_t r = 0; r < n; ++r) {
+        const V x = get(strip + r * STRIP), y = get(strip + r * STRIP + W);
+        const double fa = a[r * step], fb = b[r * step], fc = c[r * step], fd = d[r * step];
+        a0 += fa * x; a1 += fa * y; b0 += fb * x; b1 += fb * y; c0 += fc * x; c1 += fc * y; d0 += fd * x; d1 += fd * y;
     }
-}
-
-LAW_SIMD static void turned(int64_t n, int p, int k, const double* Z, const int64_t* row, const double* c, const double* A, double* x) {  // (rows less c) times A (p, k)
-    for (int64_t i = 0; i < n; ++i) {
-        const double* z = Z + row[i] * p; double* o = x + i * k;
-        for (int j = 0; j < k; ++j) o[j] = 0.0;
-        for (int l = 0; l < p; ++l) {
-            const double a = z[l] - c[l]; const double* b = A + (size_t)l * k;
-#if defined(_OPENMP) && (_OPENMP >= 201307)
-            #pragma omp simd
-#endif
-            for (int j = 0; j < k; ++j) o[j] += a * b[j];
-        }
-    }
+    put(out[0], get(out[0]) + a0); put(out[0] + W, get(out[0] + W) + a1);
+    put(out[1], get(out[1]) + b0); put(out[1] + W, get(out[1] + W) + b1);
+    put(out[2], get(out[2]) + c0); put(out[2] + W, get(out[2] + W) + c1);
+    put(out[3], get(out[3]) + d0); put(out[3] + W, get(out[3] + W) + d1);
 }
 }  // namespace law
 
-// Mean (p) and covariance (p, p) of the given rows (n) of Z (.., p). Blocks of rows are added up in their order: threads do not matter.
+// Mean (p) and covariance (p, p) of the given rows (n) of Z (.., p). Rows are added up in their order: threads do not matter.
 extern "C" ISOCLINE_API void law_cloud_c(int64_t n, int p, const double* Z, const int64_t* row, double* mean, double* cov) {
-    const int64_t block = 4096, B = (n + block - 1) / block;
-    const size_t size = (size_t)p * (p + 1);
-    std::vector<double> part((size_t)B * size), c(Z + row[0] * p, Z + row[0] * p + p);
-    #pragma omp parallel for schedule(static) num_threads(iso_rt::active_workers())
-    for (int64_t b = 0; b < B; ++b) { double* s = &part[(size_t)b * size]; law::outer(std::min(block, n - b * block), p, Z, row + b * block, c.data(), s, s + p); }
-    for (int64_t b = 1; b < B; ++b) for (size_t i = 0; i < size; ++i) part[i] += part[(size_t)b * size + i];
-    for (int j = 0; j < p; ++j) part[j] /= (double)n;
-    for (int j = 0; j < p; ++j) for (int k = j; k < p; ++k) cov[(size_t)j * p + k] = cov[(size_t)k * p + j] = part[p + (size_t)j * p + k] / (double)n - part[j] * part[k];
-    for (int j = 0; j < p; ++j) mean[j] = c[j] + part[j];
+    using law::STRIP;
+    constexpr int64_t block = 4096, run = 128;
+    const int strips = (p + STRIP - 1) / STRIP;
+    const size_t wide = (size_t)strips * STRIP;
+    const std::vector<double> c(Z + row[0] * p, Z + row[0] * p + p);
+    law::Raw<double> held;  // a block of rows less c, strip by strip
+    held.make((size_t)std::min(block, n) * wide);
+    double* Y = held.p.get();
+    std::vector<double> S(wide * wide, 0.0), sum(wide, 0.0);
+    for (int64_t a = 0; a < n; a += block) {
+        const int64_t m = std::min(block, n - a);
+        law::each_part((m + 63) / 64, [&](int64_t k) {
+            for (int64_t r = k * 64; r < std::min(m, k * 64 + 64); ++r) {
+                const double* z = Z + row[a + r] * p;
+                for (int h = 0; h < strips; ++h) for (int j = 0; j < STRIP; ++j) { const int l = h * STRIP + j; Y[(size_t)h * m * STRIP + r * STRIP + j] = l < p ? z[l] - c[l] : 0.0; }
+            }
+        });
+        constexpr int together = 8;  // strips that share the rows at hand before the next ones come from far away
+        law::each_part((strips + together - 1) / together, [&](int64_t t) {
+            const int from = (int)t * together, to = std::min(strips, from + together);
+            for (int h = from; h < to; ++h) { const double* own = Y + (size_t)h * m * STRIP; for (int64_t r = 0; r < m; ++r) for (int j = 0; j < STRIP; ++j) sum[(size_t)h * STRIP + j] += own[r * STRIP + j]; }
+            for (int64_t r = 0; r < m; r += run) for (int i = 0; i < to * STRIP; i += 4) {
+                const double* of = Y + (size_t)(i / STRIP) * m * STRIP + r * STRIP + i % STRIP;
+                const double* left[4] = {of, of + 1, of + 2, of + 3};
+                for (int h = std::max(from, i / STRIP); h < to; ++h) {
+                    double* out[4];
+                    for (int l = 0; l < 4; ++l) out[l] = &S[(size_t)(i + l) * wide + (size_t)h * STRIP];
+                    law::tile(std::min(run, m - r), left, STRIP, Y + (size_t)h * m * STRIP + r * STRIP, out);
+                }
+            }
+        });
+    }
+    for (int j = 0; j < p; ++j) sum[j] /= (double)n;
+    for (int j = 0; j < p; ++j) for (int k = j; k < p; ++k) cov[(size_t)j * p + k] = cov[(size_t)k * p + j] = S[(size_t)j * wide + k] / (double)n - sum[j] * sum[k];
+    for (int j = 0; j < p; ++j) mean[j] = c[j] + sum[j];
 }
 
 // The given rows (n) of Z (.., p), less c, times A (p, k): x (n, k).
 extern "C" ISOCLINE_API void law_turn_c(int64_t n, int p, int k, const double* Z, const int64_t* row, const double* c, const double* A, double* x) {
-    #pragma omp parallel for schedule(static) num_threads(iso_rt::active_workers())
-    for (int64_t b = 0; b < (n + 1023) / 1024; ++b) law::turned(std::min<int64_t>(1024, n - b * 1024), p, k, Z, row + b * 1024, c, A, x + b * 1024 * k);
+    using law::STRIP;
+    const int strips = (k + STRIP - 1) / STRIP;
+    std::vector<double> held((size_t)strips * STRIP * p, 0.0);
+    for (int l = 0; l < p; ++l) for (int j = 0; j < k; ++j) held[(size_t)(j / STRIP) * p * STRIP + (size_t)l * STRIP + j % STRIP] = A[(size_t)l * k + j];
+    constexpr int64_t block = 64;
+    law::each_part((n + block - 1) / block, [&](int64_t b) {
+        const int64_t a = b * block, m = std::min(block, n - a);
+        std::vector<double> y((size_t)(m + 3) / 4 * 4 * p, 0.0), o((size_t)4 * STRIP);
+        for (int64_t r = 0; r < m; ++r) { const double* z = Z + row[a + r] * p; for (int l = 0; l < p; ++l) y[(size_t)r * p + l] = z[l] - c[l]; }
+        for (int h = 0; h < strips; ++h) for (int64_t r = 0; r < m; r += 4) {
+            const int rows = (int)std::min<int64_t>(4, m - r), columns = std::min(STRIP, k - h * STRIP);
+            const double* left[4]; double* out[4];
+            for (int l = 0; l < 4; ++l) { left[l] = &y[(size_t)(r + l) * p]; out[l] = &o[(size_t)l * STRIP]; }
+            std::fill(o.begin(), o.end(), 0.0);
+            law::tile(p, left, 1, &held[(size_t)h * p * STRIP], out);
+            for (int l = 0; l < rows; ++l) std::copy_n(out[l], columns, x + (a + r + l) * k + (size_t)h * STRIP);
+        }
+    });
 }
 
 namespace law {
@@ -7055,6 +7221,42 @@ extern "C" ISOCLINE_API int iso_chunk_slice(
     }
     return bad;
 }
+
+// A whole HDF5 vector of n entries of `width` bytes: every deflated chunk (run entries; info: where it is in the file, and its size there, at most `limit`) is inflated into its place.
+extern "C" ISOCLINE_API int iso_chunk_whole(const void *ops_ptr, int fd, int64_t n, int64_t run, int width, int64_t limit, const int64_t *info, void *whole) {
+    const auto *ops = static_cast<const InflateFunctions *>(ops_ptr);
+    const int64_t chunks = (n + run - 1) / run;
+    const size_t size = (size_t)run * width;
+    auto *out = static_cast<unsigned char *>(whole);
+    int bad = 0;
+    #pragma omp parallel reduction(|:bad) num_threads(iso_rt::active_workers())
+    {
+        void *decoder = ops->create ? ops->create() : nullptr;
+        std::vector<unsigned char> src((size_t)limit), last;
+        bad = ops->create && !decoder;
+        #pragma omp for schedule(dynamic, 4)
+        for (int64_t k = 0; k < chunks; ++k) {
+            if (bad) continue;
+            const int64_t length = info[2 * k + 1];
+            for (int64_t done = 0; done < length && !bad; ) {
+                const ssize_t got = pread(fd, src.data() + done, (size_t)(length - done), (off_t)(info[2 * k] + done));
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) bad = 1; else done += got;
+            }
+            if (bad) continue;
+            const size_t used = (size_t)std::min(n - k * run, run) * width;
+            unsigned char *to = out + (size_t)k * size;
+            if (used < size) { last.resize(size); to = last.data(); }  // the last chunk is stored in full
+            size_t actual = 0;
+            if (decoder) bad = ops->fast(decoder, src.data(), (size_t)length, to, size, &actual) != 0;
+            else { unsigned long written = (unsigned long)size; bad = ops->ordinary(to, &written, src.data(), (unsigned long)length) != 0; actual = (size_t)written; }
+            bad |= actual < used;
+            if (!bad && used < size) std::memcpy(out + (size_t)k * size, to, used);
+        }
+        if (decoder) ops->destroy(decoder);
+    }
+    return bad;
+}
 #endif
 
 // Strict OpenMP 2.0 sorted-unique + depth + stats validation for one page of compact (uint16, uint8) rows.
@@ -7347,7 +7549,7 @@ extern "C" ISOCLINE_API void law_sum_indexed_c(
     const float* const* rE, const int64_t* row, const double* share,
     const double* corr, const double* pos, int np, double zmax,  // corr: none (null) for independent states
     const double* rad, const double* lsurv,
-    const int64_t* ident, int64_t seed, double everywhere, double enough, const double* T_obs, double* p_out
+    const int64_t* ident, int64_t seed, double everywhere, double enough, int64_t most, int turns, int steps, const double* T_obs, double* p_out
 ) {
     const int q = (int)dims[0], W = law::W;
     const double inv = (np - 1) / zmax;
@@ -7355,6 +7557,7 @@ extern "C" ISOCLINE_API void law_sum_indexed_c(
         std::vector<double> u, a, Q, T, alike, add, often, far, thin;
         std::vector<int> on, with, rank;
         std::vector<const float*> root;
+        law::Tilted tilted;
         Room(int N, int q, bool corr) : u((size_t)N * q * law::W), a((size_t)N * law::W), Q(corr ? (size_t)N * N : 0), T(Q.size()), alike((size_t)N * q), add(N),
                                         often(N + 1 + law::W), far(often.size()), thin(often.size()), on(N), with(q), rank(N + 1), root(N) {}
     };
@@ -7431,18 +7634,19 @@ extern "C" ISOCLINE_API void law_sum_indexed_c(
             }
             law::inverse(n, a, root, pos, np, R, rad, ls, tg, often + k0, far + k0);
         }
-        const double most = *std::max_element(often, often + K);
+        const double top = *std::max_element(often, often + K);
         double whole = 0.0;
-        for (int k = 0; k < K; ++k) { often[k] = std::exp(often[k] - most); whole += often[k]; far[k] = std::max(far[k], 1.0); }
+        for (int k = 0; k < K; ++k) { often[k] = std::exp(often[k] - top); whole += often[k]; far[k] = std::max(far[k], 1.0); }
         for (int k = 0; k < K; ++k) { often[k] /= whole; thin[k] = (1.0 - everywhere) * often[k] / std::pow(far[k], rank[k]); }
 
         const uint64_t start = (uint64_t)seed + law::mix64((uint64_t)ident[g]), step = 2 * (uint64_t)N * q + 2;
         double sum = 0.0, squares = 0.0, p = 0.0, density[law::W], lp[law::W], reach[law::W];
-        for (int64_t drawn = 0; ; ) {
+        const double* tilt = nullptr;
+        for (int64_t drawn = 0, before = 0; ; ) {
             for (int h0 = 0; h0 < ndir; h0 += W) {
                 const int lanes = std::min(W, ndir - h0);
                 uint64_t key[law::W];
-                for (int l = 0; l < W; ++l) key[l] = start + (uint64_t)(drawn + h0 + std::min(l, lanes - 1)) * step;
+                for (int l = 0; l < W; ++l) key[l] = start + (uint64_t)(before + drawn + h0 + std::min(l, lanes - 1)) * step;
                 law::normals(key, n * q, u);
                 for (int e = 0; e < q; ++e) std::fill(u + (size_t)(e * n + with[e]) * W, u + (size_t)((e + 1) * n) * W, 0.0);
                 for (int l = 0; l < lanes; ++l) {
@@ -7451,6 +7655,15 @@ extern "C" ISOCLINE_API void law_sum_indexed_c(
                     double left = (pick - everywhere) / (1.0 - everywhere);
                     int k = 0;
                     for (; k < n && left >= often[k]; ++k) left -= often[k];
+                    if (tilt && k == n) {
+                        for (int e = 0; e < q; ++e) {
+                            double* v = u + (size_t)(e * n) * W + l;
+                            for (int i = 0; i < n; ++i) add[i] = v[(size_t)i * W];
+                            room.tilted.bend(n, e, corr != nullptr, add);
+                            for (int i = 0; i < n; ++i) v[(size_t)i * W] = add[i];
+                        }
+                        continue;
+                    }
                     for (int e = 0; e < rank[k]; ++e) {
                         double* v = u + (size_t)(e * n) * W + l;
                         if (k < n && !corr) { v[(size_t)k * W] += (far[k] - 1.0) * v[(size_t)k * W]; continue; }
@@ -7465,13 +7678,33 @@ extern "C" ISOCLINE_API void law_sum_indexed_c(
                 for (int i = 0; i < n * q; ++i) for (int l = 0; l < W; ++l) nn[l] += u[(size_t)i * W + l] * u[(size_t)i * W + l];
                 for (int l = 0; l < W; ++l) nn[l] = 1.0 / std::sqrt(nn[l]);
                 for (int i = 0; i < n * q; ++i) for (int l = 0; l < W; ++l) u[(size_t)i * W + l] *= nn[l];
-                law::facing(n, M, rank, corr ? Q : nullptr, alike, far, thin, everywhere, inv, u, a, density);
+                law::facing(n, M, rank, corr ? Q : nullptr, alike, far, thin, everywhere, inv, u, tilt, a, density);
                 law::inverse(n, a, root, pos, np, R, rad, ls, tg, lp, reach);
                 for (int l = 0; l < lanes; ++l) { const double v = std::exp(lp[l]) / density[l]; sum += v; squares += v * v; }
             }
             drawn += ndir;
             p = sum / (double)drawn;
-            if (!((squares / (double)drawn - p * p) / (double)drawn > enough * enough * p * p)) break;
+            if (!((squares / (double)drawn - p * p) / (double)drawn > enough * enough * p * p) || drawn >= most) break;
+            if (tilt || drawn < 2 * n) continue;
+            // As much work as to look where the sum comes from: some of the states, together, that no axis finds. Tilted noise takes the place of the last axis, and the count starts again.
+            room.tilted.find(n, q, corr ? Q : nullptr, with, root, pos, np, Z, inv, tg, turns, steps);
+            tilt = room.tilted.w.data();
+            for (int k = 0; k < n; ++k) {
+                const double* tail = lsurv + (size_t)(rank[k] - 1) * R;
+                const int i = std::min(std::max((int)(std::upper_bound(rad, rad + R, far[k]) - rad) - 1, 0), R - 2);
+                often[k] = tail[i] + std::min((far[k] - rad[i]) / (rad[i + 1] - rad[i]), 1.0) * (tail[i + 1] - tail[i]);
+            }
+            often[n] = room.tilted.mass;
+            const double high = *std::max_element(often, often + K);
+            double one = 0.0, norm = 0.0;
+            for (int k = 0; k < K; ++k) { often[k] = std::exp(often[k] - high); if (k < n) one += often[k]; }
+            const double every = one + often[n];
+            one = std::max(one, 1e-300);
+            for (int k = 0; k < n; ++k) { often[k] = 0.5 * often[k] / every + 0.25 * often[k] / one; thin[k] = (1.0 - everywhere) * often[k] / std::pow(far[k], rank[k]); }
+            often[n] = 0.5 * often[n] / every + 0.25;
+            for (int e = 0; e < q; ++e) for (int i = 0; i < n; ++i) norm += std::log(corr ? room.tilted.L[(size_t)e * n * n + (size_t)i * n + i] : room.tilted.L[(size_t)e * n + i]);
+            thin[n] = (1.0 - everywhere) * often[n] * std::exp(norm);
+            sum = squares = 0.0; before += drawn; drawn = 0;
         }
         p_out[g] = std::min(std::max(p, 1e-300), 1.0);
     };

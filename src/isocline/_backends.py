@@ -169,6 +169,9 @@ def _configure_c_abi(lib):
     if hasattr(lib, "iso_chunk_slice"):
         lib.iso_chunk_slice.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.c_int, ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8)]
         lib.iso_chunk_slice.restype = ctypes.c_int
+    if hasattr(lib, "iso_chunk_whole"):
+        lib.iso_chunk_whole.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_int, ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.c_void_p]
+        lib.iso_chunk_whole.restype = ctypes.c_int
     if hasattr(lib, "iso_checked_rows"):
         lib.iso_checked_rows.argtypes = [ctypes.c_int64, ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_uint16), ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int64)]
         lib.iso_checked_rows.restype = ctypes.c_int

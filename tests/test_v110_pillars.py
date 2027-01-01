@@ -13,6 +13,12 @@ import isocline
 from isocline import evidence as ev
 
 
+@pytest.fixture(autouse=True)
+def _from_disk(monkeypatch):
+    """Matrices on disk stay there, as where memory is short: these tests are about pages."""
+    monkeypatch.setattr("isocline.api.in_memory", lambda *a: None)
+
+
 def test_v110_backed_fast_csr_exact_parity_auto_and_strata(tmp_path):
     """Parallel chunk-slice RowWindows + single-pass moments_for_test must match in-memory de() to 0.0 (both auto and strata_key)."""
     rg = np.random.default_rng(1101)

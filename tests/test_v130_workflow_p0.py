@@ -208,6 +208,7 @@ def test_iso04_n_threads_and_linux_affinity_quota():
 # ISO-05 (P0): temp_dir= AND zero-spill streaming fallback under read-only/tiny TMPDIR
 # ---------------------------------------------------------------------------
 def test_iso05_temp_dir_and_readonly_tmpdir_zero_spill_fallback(tmp_path, monkeypatch):
+    monkeypatch.setattr("isocline.api.in_memory", lambda *a: None)  # memory is short
     adata = _make_sc_adata(seed=505, D=8, cells_per_d=40, G=120)
     h5 = tmp_path / "backed_iso05.h5ad"
     adata.write_h5ad(h5)

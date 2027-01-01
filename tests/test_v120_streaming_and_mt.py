@@ -3,6 +3,12 @@ from __future__ import annotations
 import numpy as np
 import scipy.sparse as sp
 from isocline import _backends as bk, _windows as win_mod, evidence as ev, math_core as mc
+import pytest
+
+@pytest.fixture(autouse=True)
+def _from_disk(monkeypatch):
+    """Matrices on disk stay there, as where memory is short: these tests are about pages."""
+    monkeypatch.setattr("isocline.api.in_memory", lambda *a: None)
 
 
 class _FakeDs:

@@ -13,6 +13,12 @@ import pandas as pd
 from isocline import _backends, _backends as bk, _windows as win, math_core
 
 
+@pytest.fixture(autouse=True)
+def _from_disk(monkeypatch):
+    """Matrices on disk stay there, as where memory is short: these tests are about pages."""
+    monkeypatch.setattr("isocline.api.in_memory", lambda *a: None)
+
+
 @contextlib.contextmanager
 def _backed(path, x, compression):
     ad = pytest.importorskip("anndata")

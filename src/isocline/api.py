@@ -23,7 +23,7 @@ from ._backends import csr_scan_cpp, force_numpy_backend, resolve_backend, scann
 from ._design import build_design_and_contrast, snap_block_constant_metadata
 from ._scale import _is_strictly_binary_matrix, linear_scale, scale_csr_columns
 from .manifold import build_pure_graph_manifold, diffuse_stratum_fields, interpolate_cell_isoclines
-from ._windows import RowWindows, row_windows
+from ._windows import RowWindows, in_memory, read_once, row_windows
 from .math_core import _StatePlanes, _statistics, canonicalize_sparse_checked, compute_strata_sufficient_stats, iter_row_chunks
 from .state_geometry import find_states, pooled_hollow_chart, strays
 
@@ -920,13 +920,22 @@ def _de_impl(
     if is_pbx_input(adata):
         adata = load_pbx_as_anndata(adata)
     raw_mat, resolved_genes = _resolve_adata_layer(adata, layer)
+    if b != "numpy":
+        whole = in_memory(raw_mat, chunk_size)
+        raw_mat = raw_mat if whole is None else whole
+        del whole
     raw_mat = canonicalize_sparse_checked(raw_mat)
     if sp.issparse(raw_mat) and not sp.isspmatrix_csr(raw_mat):  # by rows once, not anew in every pass; a CSR array is the same data under another name
         raw_mat = sp.csr_matrix(raw_mat)
-    store = row_windows(raw_mat, chunk_size, native=b != "numpy", temp_dir=temp_dir)
+    store, again = row_windows(raw_mat, chunk_size, native=b != "numpy", temp_dir=temp_dir), None
+    del raw_mat
     try:
         try:
             Y = linear_scale(store, native=b != "numpy", single_cells=adata.obs[donor_key].duplicated().any() if donor_key in adata.obs.columns else True)
+            if b != "numpy":
+                Y = again = read_once(Y, chunk_size, temp_dir)
+            if not isinstance(store, RowWindows):
+                store = None
             return _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadata, block, offset, weights, lfc_threshold, chunk_size, b, resolved_genes=resolved_genes)
         except ValueError as exc:
             if "negative" in str(exc).lower():
@@ -935,8 +944,9 @@ def _de_impl(
                     raise ValueError(f"{exc}{hint}") from exc
             raise
     finally:
-        if isinstance(store, RowWindows):
-            store.close()  # the copy of a matrix on disk in row order
+        for copy in (store, again):
+            if isinstance(copy, RowWindows):
+                copy.close()  # the copy of a matrix on disk in row order
 
 
 def _de(adata, Y, donor_key, formula, contrast, basis, strata_key, donor_metadata, block, offset, weights, lfc_threshold, chunk_size, b, resolved_genes=None):

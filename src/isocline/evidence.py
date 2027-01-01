@@ -37,7 +37,9 @@ RADII = np.r_[0.01, np.arange(0.15, 10.0, 0.15), np.geomspace(10.0, ZMAX, 24)]
 ZFINE = np.linspace(0.0, ZMAX, 1541)
 WINDOWS = 2.0 ** -np.arange(1, 6)  # how much of all genes informs a gene's donor variance: all alike, or a triangle as wide at half height; the data choose
 LN2 = math.log(2.0)
+TURNS, STEPS = 3, 10  # of `_tilted`: looks at the evidence, and steps to the sum
 EVERYWHERE = 0.1  # part of the directions of an integral that is uniform: none weighs more than ten times what it should
+MOST = 1 << 17  # directions of one integral, at most, so that every one ends; nearly all do with a hundredth of that
 ENOUGH = 0.1  # an integral over directions ends when its standard error is this part of it: errors of that size put a hundredth more p-values below a cut than there should be
 
 _TYPES = {"float64": ctypes.c_double, "float32": ctypes.c_float, "int64": ctypes.c_int64, "int8": ctypes.c_int8, "uint8": ctypes.c_uint8, "int32": ctypes.c_int32}
@@ -87,7 +89,7 @@ def configure(lib):
         "law_detect_c": [i64, i64, i, _D, _D, f64, _D, i] + [_D] * 5,
         "law_gram_c": [i64, i64, i, _D, _D, _D],
         "law_free_scores_c": [i, i64, _I, i, ctypes.POINTER(at), _I, _D, _D, _D, _D, f64, _D],
-        "law_sum_indexed_c": [i, i64, _I, i, i, i, ctypes.POINTER(at), _I, _D, _D, _D, i, f64, _D, _D, _I, i64, f64, f64, _D, _D],
+        "law_sum_indexed_c": [i, i64, _I, i, i, i, ctypes.POINTER(at), _I, _D, _D, _D, i, f64, _D, _D, _I, i64, f64, f64, i64, i, i, _D, _D],
         "law_cr2_c": [i, i64, i, i, _D, _D, _D, _D, _D, _D, _D, _D, _D, _D, _U, _D],
         "law_pursue_c": [i64, i, _D, _L, i, i, _D, i, i, _I, _L, _D],
         "law_gaps_c": [i64, i, _D, _L, i, i, _I, _L, _D],
@@ -2032,11 +2034,67 @@ def _summed_scores(nodes, row, share, r, rE, lib):
     return out
 
 
+def _tilted(Q, use, tables, T, pos):
+    """Normal noise under which the evidence of a gene's states comes to T on average. Under no change the scores of its states are z = Q x for every tested coefficient; with the evidence of a
+    state w |z|^2 / 2, x has precision I - theta Q' diag(w) Q, and theta brings the sum to T (exponential tilting; Glasserman, Heidelberger & Shahabuddin 2000). w is what the evidence of every state is
+    at the size that its score has under this very noise. Steps are fixed in number: the noise only says where to look. Returns the Cholesky factor of every coefficient's precision (the identity where
+    a state lacks it), theta w, and the log of the bound on the probability that it gives."""
+    n = len(Q)
+
+    def at(theta, S):
+        """Factors, variance of every state's score, and the mean sum (infinite beyond the last theta)."""
+        L, v = [], np.zeros(n)
+        for e, on in enumerate(use):
+            try:
+                L.append(np.linalg.cholesky(np.eye(n) - theta * S[e]))
+            except np.linalg.LinAlgError:
+                return None, None, np.inf
+            v += np.where(on, np.sum(np.linalg.solve(L[-1], Q.T) ** 2, axis=0), 0.0)
+        return L, v, 0.5 * float(w @ v)
+
+    w = np.ones(n)
+    for turn in range(TURNS):
+        S = [Q.T @ ((w * on)[:, None] * Q) for on in use]
+        x, f0 = S[0][int(np.argmax(np.diag(S[0])))] + np.diag(S[0]), 0.5 * float(sum((w * on) @ np.sum(Q ** 2, axis=1) for on in use))
+        for _ in range(32):  # the largest eigenvalue (the first coefficient has all states), from below
+            x = S[0] @ x
+            x /= max(np.linalg.norm(x), 1e-300)
+        top = max(float(x @ S[0] @ x), 1e-300)
+        theta = 0.0
+        if f0 < T:
+            low, high, last, was, best, near = 0.0, 1.0 / top, 0.0, f0, 0.0, T - f0
+            theta = max(1.0 - 0.5 * top / max(T - f0 + 0.5 * top, 1e-300), 0.0) / top * (1.0 - 1e-9)
+            for _ in range(STEPS):  # one over the sum is close to a line in theta
+                f = at(theta, S)[2]
+                if abs(f - T) < near:
+                    best, near = theta, abs(f - T)
+                if f <= T:
+                    low = theta
+                    slope = (1.0 / was - 1.0 / f) / (theta - last) if theta > last and f > was else 0.0
+                    last, was = theta, f
+                    step = theta + (1.0 / f - 1.0 / T) / slope if slope > 0.0 else high
+                else:
+                    high = theta
+                    step = low + (theta - low) * (1.0 / was - 1.0 / T) / max(1.0 / was - 1.0 / f, 1e-300) if np.isfinite(f) else high
+                theta = step if low < step < high else 0.5 * (low + high)
+            theta = best
+        L, v, _ = at(theta, S)
+        if turn < TURNS - 1:
+            z = np.minimum(np.sqrt(v) * ((len(pos) - 1) / ZMAX), len(pos) - 1.000001)
+            i = z.astype(int)
+            z = pos[i] + (z - i) * (pos[i + 1] - pos[i])
+            i = np.minimum(z.astype(int), tables.shape[1] - 2)
+            r = np.arange(n)
+            w = 0.5 * w + (tables[r, i] + (z - i) * (tables[r, i + 1].astype(np.float64) - tables[r, i])) ** 2 / np.maximum(v, 1e-300)
+    return L, theta * w, -float(sum(np.sum(np.log(np.diag(a))) for a in L)) - theta * T
+
+
 def _sum_own(rE, row, share, dims, corr, ident, T_obs, ndir, seed, lib):
     """Of every gene the probability P_0(sum_i E_i(Z_i) >= T_obs[g]) under no change, zero cross-gene pooling. corr: correlation of the noise that donors carry from state to state; None: independent states.
 
     Noise = radius * direction, and along a direction the sum passes T once: only directions are drawn. They lie near the axes along which the null comes to T soonest, one state alone or all
-    together, as near and as often as the distance to T along each axis says; a part EVERYWHERE is uniform. Rounds of ndir directions follow until the standard error is ENOUGH of the probability."""
+    together, as near and as often as the distance to T along each axis says; a part EVERYWHERE is uniform. Rounds of ndir directions follow until the standard error is ENOUGH of the probability.
+    Where twice as many directions as there are states do not do, some of the states change together, and `_tilted` noise finds which."""
     G, N = row.shape
     Z = len(NOISE)
     R, q = len(RADII), int(dims[0])
@@ -2047,7 +2105,7 @@ def _sum_own(rE, row, share, dims, corr, ident, T_obs, ndir, seed, lib):
     if lib is not None:
         roots = (ctypes.c_void_p * N)(*(ctypes.cast(_ptr(a), ctypes.c_void_p) for a in rE))
         lib.law_sum_indexed_c(N, G, _ptr(dims), Z, R, ndir, roots, _ptr(row), _ptr(share), None if corr is None else _ptr(corr), _ptr(pos), len(pos), ZMAX, _ptr(RADII), _ptr(lsurv),
-                              _ptr(ident), seed, EVERYWHERE, ENOUGH, _ptr(T_obs), _ptr(out))
+                              _ptr(ident), seed, EVERYWHERE, ENOUGH, MOST, TURNS, STEPS, _ptr(T_obs), _ptr(out))
         return out
     for g in range(G):
         on = np.flatnonzero(row[g] >= 0)
@@ -2102,22 +2160,39 @@ def _sum_own(rE, row, share, dims, corr, ident, T_obs, ndir, seed, lib):
         thin = (1.0 - EVERYWHERE) * often / far ** rank
         with np.errstate(over="ignore"):
             start = np.uint64(np.int64(seed)) + _mix(np.atleast_1d(ident[g]).astype(np.uint64))[0]
-        total, squares, drawn = 0.0, 0.0, 0
+        total, squares, drawn, before, tilt = 0.0, 0.0, 0, 0, None
         while True:
             with np.errstate(over="ignore"):
-                key = start + np.arange(drawn, drawn + ndir, dtype=np.uint64) * np.uint64(2 * N * q + 2)
+                key = start + np.arange(before + drawn, before + drawn + ndir, dtype=np.uint64) * np.uint64(2 * N * q + 2)
                 U = np.stack([np.sqrt(-2.0 * np.log(_unit(key + np.uint64(2 * i)))) * np.cos(2.0 * math.pi * _unit(key + np.uint64(2 * i + 1))) for i in range(n * q)], axis=1).reshape(ndir, q, n) * use
                 pick = (np.arange(ndir) + _unit(key + np.uint64(2 * N * q))) / ndir
             k = np.minimum(np.searchsorted(until, (pick - EVERYWHERE) / (1.0 - EVERYWHERE), side="right"), n)
             along = np.einsum("hqn,hqn->hq", U, axes[k])[:, :, None] * axes[k]
-            U = U + np.where(pick >= EVERYWHERE, far[k] - 1.0, 0.0)[:, None, None] * along
+            bent = pick >= EVERYWHERE
+            if tilt is not None:
+                own = bent & (k == n)
+                for e in range(q):
+                    U[own, e] = np.linalg.solve(tilt[0][e].T, U[own, e].T).T
+                bent &= k < n
+            U = U + np.where(bent, far[k] - 1.0, 0.0)[:, None, None] * along
             U /= np.sqrt(np.sum(U ** 2, axis=(1, 2)))[:, None, None]
             near = np.sum(np.einsum("hqn,kqn->hkq", U, axes) ** 2, axis=2)
-            v = np.exp(passes(np.sqrt(near[:, :n]))[0]) / (EVERYWHERE + np.sum(thin * (1.0 - near * (1.0 - 1.0 / far ** 2)) ** (-0.5 * M), axis=1))
+            less = 1.0 - near * (1.0 - 1.0 / far ** 2)
+            if tilt is not None:
+                less[:, n] = np.maximum(1.0 - near[:, :n] @ tilt[1], 1e-300)
+            v = np.exp(passes(np.sqrt(near[:, :n]))[0]) / (EVERYWHERE + np.sum(thin * less ** (-0.5 * M), axis=1))
             total, squares, drawn = total + float(np.sum(v)), squares + float(np.sum(v * v)), drawn + ndir
             p = total / drawn
-            if not (squares / drawn - p * p) / drawn > ENOUGH ** 2 * p * p:
+            if not (squares / drawn - p * p) / drawn > ENOUGH ** 2 * p * p or drawn >= MOST:
                 break
+            if tilt is None and drawn >= 2 * n:  # as much work as to look where the sum comes from
+                L, _, mass = tilt = _tilted(Q, use, tables, tg, pos)
+                often = np.append([np.interp(far[i], RADII, lsurv[dn[i] - 1]) for i in range(n)], mass)
+                often = np.exp(often - often.max())
+                often = 0.5 * often / often.sum() + 0.25 * np.append(often[:n] / max(often[:n].sum(), 1e-300), 1.0)
+                until = np.cumsum(often)
+                thin = (1.0 - EVERYWHERE) * often / np.append(far[:n] ** dn, 1.0 / np.prod([np.prod(np.diag(a)) for a in L]))
+                total, squares, drawn, before = 0.0, 0.0, 0, before + drawn
         out[g] = min(max(p, 1e-300), 1.0)
     return out
 

@@ -1,5 +1,38 @@
 # Changelog
 
+## [1.6.1] — 2027-01-01
+
+Compared with 1.6.0 on identical Google Cloud machines (16 vCPUs), one workload per machine.
+
+### Fixed
+- **Analyses with given cell types could run without end.** To get a gene's p-value across cell types, 1.6.0 draws random directions until the error is small, with no limit. Where a gene changes in several cell types but not in all, it rarely looked in the right places. On 2.5 million cells of 522 donors with 22 cell types (two copies of a lupus cohort), 1.6.0 was stopped after 6,800 s; 1.6.1 takes 45 s. Draws now follow the gene's own evidence and the noise its cell types share, and end after 131,072 directions at the latest. 1.5.1 does not have this fault.
+
+### Speed and memory
+- **Matrices on disk are decoded once.** Before, log-normalized values, chosen columns and files without room for temporary pages were decoded again in each of about 160 passes. A matrix opened with `backed="r"` is now read into memory if at least three times its size is free. Otherwise it is streamed from temporary pages, made once for every kind of input. Lupus cohort, 1.26 million cells:
+
+| File | 1.6.0 | 1.6.1 |
+|---|---:|---:|
+| Counts, compressed | 505 s, 9.9 GiB | 122 s, 16.1 GiB |
+| log1p | 2,830 s, 9.3 GiB | 117 s, 15.7 GiB |
+
+- **Reading whole takes more memory where there is room for it:**
+
+| Simulated cells on disk | 1.6.0 | 1.6.1 |
+|---|---:|---:|
+| 50,000, stored by gene | 4.1 s, 0.4 GiB | 3.0 s, 0.8 GiB |
+| 100,000 | 7.6 s, 0.6 GiB | 3.0 s, 1.5 GiB |
+| 100,000 in 500 states | 60.2 s, 3.0 GiB | 42.1 s, 2.5 GiB |
+| 350,000 | 7.9 s, 1.2 GiB | 7.3 s, 2.5 GiB |
+| 1.1 million | 16.5 s, 2.9 GiB | 15.0 s, 6.9 GiB |
+
+  In containers with little memory left (1.5, 4 and 9 GiB), 100,000, 350,000 and 1.1 million cells are streamed as before, in 0.6, 0.4 and 0.5 GiB. The compressed lupus file with 12 GiB left takes 506 s and 9.9 GiB (1.6.0: 518 s and 9.9 GiB).
+- **Cell states cut from many axes:** covariances and rotations of cells now use the processor's cache. With 1,600 axes, a covariance of 65,536 cells takes 2 s instead of 65 s on 8 threads. Real atlases we tried have 54 to 229 axes and gain little.
+- Data in memory otherwise take the same time within 3% (lupus cohort 91 to 93 s).
+
+### Results
+- p-values across cell states are new random estimates of the same quantity, so they move a little. Real cohorts change by at most a few genes: human gut 292 to 291, COVID-19 blood 863 to 862, mouse muscle 870 to 866, mouse gut 215 to 214. The largest change is 280 to 265 genes in a two-coefficient test over three mouse ages.
+- Mean top-500 agreement with pseudobulk `edgeR-QLF` is 0.567 in both. Shuffled mouse ages give a mean of 18.6 to 19.6 calls when age is ignored. Of 674 splits of real donors without a difference, 19 have a call in both.
+
 ## [1.6.0] — 2026-12-31
 
 Compared with 1.5.1 on identical Google Cloud machines (16 vCPUs), one workload per machine.
