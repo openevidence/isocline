@@ -33,6 +33,7 @@
 #endif
 #if !defined(_WIN32)
 #include <cerrno>
+#include <pthread.h>
 #include <unistd.h>
 #endif
 #include <cstdio>
@@ -44,6 +45,7 @@
 #ifndef _OPENMP
 #include <thread>
 #include <condition_variable>
+#include <exception>
 #endif
 
 namespace iso_rt {
@@ -160,7 +162,7 @@ static inline int workers() { return iso_rt::active_workers(); }
 
 // Persistent C++17 worker pool for non-OpenMP builds (macOS Apple Clang / Windows / POSIX):
 // eliminates per-call OS thread spawn/join overhead, shuts down cleanly at process exit,
-// and guards against nested re-entrant dispatch without deadlock.
+// guards against nested re-entrant dispatch and POSIX fork(), and propagates worker exceptions.
 class PersistentPool {
     std::mutex dispatch_mtx_;
     std::mutex mtx_;
@@ -168,16 +170,35 @@ class PersistentPool {
     std::condition_variable cv_done_;
     std::vector<std::thread> threads_;
     std::function<void(int)> task_;
+    std::exception_ptr first_exc_;
     int active_nt_ = 1;
     uint64_t gen_ = 0;
     int pending_ = 0;
     bool stop_ = false;
+#if !defined(_WIN32)
+    pid_t owner_pid_ = getpid();
+#endif
 
 public:
     static bool& in_pool_flag() {
         static thread_local bool in_pool = false;
         return in_pool;
     }
+
+#if !defined(_WIN32)
+    bool is_owner_pid() const { return owner_pid_ == getpid(); }
+    void lock_for_fork() {
+        dispatch_mtx_.lock();
+        mtx_.lock();
+    }
+    void unlock_after_fork() {
+        mtx_.unlock();
+        dispatch_mtx_.unlock();
+    }
+    bool try_lock_dispatch() { return dispatch_mtx_.try_lock(); }
+    void unlock_dispatch() { dispatch_mtx_.unlock(); }
+#endif
+
 private:
 
     struct InPoolGuard {
@@ -207,13 +228,21 @@ private:
                     }
                 } done_guard{this};
                 InPoolGuard pool_guard(in_pool_flag());
-                fn(tid);
+                try {
+                    fn(tid);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lk(mtx_);
+                    if (!first_exc_) first_exc_ = std::current_exception();
+                }
             }
         }
     }
 
 public:
     ~PersistentPool() {
+#if !defined(_WIN32)
+        if (owner_pid_ != getpid()) return;
+#endif
         {
             std::lock_guard<std::mutex> lk(mtx_);
             stop_ = true;
@@ -239,34 +268,96 @@ public:
         {
             std::lock_guard<std::mutex> lk(mtx_);
             task_ = fn;
+            first_exc_ = nullptr;
             active_nt_ = nt;
             pending_ = need_workers;
             ++gen_;
         }
         cv_work_.notify_all();
-        struct WaitGuard {
-            PersistentPool* self;
-            ~WaitGuard() {
-                std::unique_lock<std::mutex> lk(self->mtx_);
-                self->cv_done_.wait(lk, [&]() { return self->pending_ == 0; });
-                self->task_ = nullptr;
+        std::exception_ptr caller_exc;
+        std::exception_ptr worker_exc;
+        {
+            struct WaitGuard {
+                PersistentPool* self;
+                std::exception_ptr* worker_exc_out;
+                ~WaitGuard() {
+                    std::unique_lock<std::mutex> lk(self->mtx_);
+                    self->cv_done_.wait(lk, [&]() { return self->pending_ == 0; });
+                    self->task_ = nullptr;
+                    *worker_exc_out = self->first_exc_;
+                    self->first_exc_ = nullptr;
+                }
+            } wait_guard{this, &worker_exc};
+            InPoolGuard pool_guard(in_pool_flag());
+            try {
+                fn(0);
+            } catch (...) {
+                caller_exc = std::current_exception();
             }
-        } wait_guard{this};
-        InPoolGuard pool_guard(in_pool_flag());
-        fn(0);
+        }
+        if (caller_exc) std::rethrow_exception(caller_exc);
+        if (worker_exc) std::rethrow_exception(worker_exc);
     }
 };
 
+#if !defined(_WIN32)
+static pthread_mutex_t g_pool_init_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_pool_atfork_once = PTHREAD_ONCE_INIT;
+static PersistentPool* g_pool = nullptr;
+
+static void atfork_prepare() {
+    pthread_mutex_lock(&g_pool_init_mtx);
+    if (g_pool) g_pool->lock_for_fork();
+}
+static void atfork_parent() {
+    if (g_pool) g_pool->unlock_after_fork();
+    pthread_mutex_unlock(&g_pool_init_mtx);
+}
+static void atfork_child() {
+    g_pool = nullptr;
+    PersistentPool::in_pool_flag() = false;
+    pthread_mutex_unlock(&g_pool_init_mtx);
+}
+static void atexit_teardown() {
+    pthread_mutex_lock(&g_pool_init_mtx);
+    PersistentPool* p = g_pool;
+    if (p && p->is_owner_pid()) {
+        if (p->try_lock_dispatch()) {
+            g_pool = nullptr;
+            p->unlock_dispatch();
+            pthread_mutex_unlock(&g_pool_init_mtx);
+            delete p;
+            return;
+        }
+    }
+    pthread_mutex_unlock(&g_pool_init_mtx);
+}
+static void register_pool_hooks() {
+    pthread_atfork(atfork_prepare, atfork_parent, atfork_child);
+    std::atexit(atexit_teardown);
+}
+static inline PersistentPool& global_pool() {
+    pthread_once(&g_pool_atfork_once, register_pool_hooks);
+    pthread_mutex_lock(&g_pool_init_mtx);
+    if (!g_pool || !g_pool->is_owner_pid()) {
+        g_pool = new PersistentPool();
+    }
+    PersistentPool* p = g_pool;
+    pthread_mutex_unlock(&g_pool_init_mtx);
+    return *p;
+}
+#else
 static inline PersistentPool& global_pool() {
     static PersistentPool pool;
     return pool;
 }
+#endif
 
 template <typename WorkerFn>
 static inline void run_chunks(int64_t total, int64_t grain, WorkerFn&& worker) {
     if (total <= 0) return;
     const int64_t g = grain > 0 ? grain : 1;
-    const int nt = (int)std::min<int64_t>((int64_t)workers(), (total + g - 1) / g);
+    const int nt = PersistentPool::in_pool_flag() ? 1 : (int)std::min<int64_t>((int64_t)workers(), (total + g - 1) / g);
     if (nt <= 1) { worker(0, total); return; }
     std::atomic<int64_t> cursor{0};
     global_pool().run(nt, [&](int) {
@@ -441,6 +532,7 @@ static inline void csr_donor_moments_impl(
         int32_t dm = d_map_row[i];
         if (dm >= 0 && dm < D_act) d_rows[static_cast<size_t>(dm)].push_back(i);
     }
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 1) num_threads(iso_rt::active_workers())
     for (int64_t d = 0; d < D_act; ++d) {
         double* mu_d = mu_out + d * n_cols;
@@ -462,6 +554,30 @@ static inline void csr_donor_moments_impl(
             }
         }
     }
+#else
+    law_mt::run_chunks(D_act, 1, [&](int64_t _mt_lo, int64_t _mt_hi) {
+        for (int64_t d = _mt_lo; d < _mt_hi; ++d) {
+            double* mu_d = mu_out + d * n_cols;
+            double* sw_d = sq_w_out + d * n_cols;
+            double* swt_d = sq_wt_out + d * n_cols;
+            const auto& rows = d_rows[static_cast<size_t>(d)];
+            for (int64_t i : rows) {
+                const double inv = inv_L[i];
+                const double wi = w_row[i];
+                const double wti = wt_row[i];
+                const int64_t a = indptr[i], b = indptr[i + 1];
+                for (int64_t p = a; p < b; ++p) {
+                    const int64_t j = static_cast<int64_t>(indices[p]);
+                    const double v = static_cast<double>(data[p]) * inv;
+                    const double v2 = v * v;
+                    mu_d[j] += wi * v;
+                    sw_d[j] += wi * v2;
+                    swt_d[j] += wti * v2;
+                }
+            }
+        }
+    });
+#endif
 }
 
 extern "C" {
@@ -2691,6 +2807,7 @@ struct Shares {
         double ll = 0.0;
         for (int it = 0; it < 200; ++it) {
             const bool newton = !fresh || it >= 5;
+#ifdef _OPENMP
             #pragma omp parallel num_threads(iso_rt::active_workers())
             {
                 const ThreadNoSubnormals guard;
@@ -2702,6 +2819,19 @@ struct Shares {
                     lls[(size_t)i] = f.add(th, i * part, std::min((i + 1) * part, G), s, newton ? s + n : nullptr);
                 }
             }
+#else
+            law_mt::run_workers_static(parts, [&](int, int, auto&& _mt_next) {
+                const ThreadNoSubnormals guard;
+                Shares f(*this);
+                _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                    for (int64_t i = _mt_lo; i < _mt_hi; ++i) {
+                        double* s = &sums[(size_t)i * size];
+                        std::fill_n(s, size, 0.0);
+                        lls[(size_t)i] = f.add(th, i * part, std::min((i + 1) * part, G), s, newton ? s + n : nullptr);
+                    }
+                });
+            });
+#endif
             std::fill(all.begin(), all.end(), 0.0); ll = 0.0;
             for (int64_t i = 0; i < parts; ++i) { ll += lls[(size_t)i]; for (size_t j = 0; j < size; ++j) all[j] += sums[(size_t)i * size + j]; }
             if (step((double)G, extra, all.data(), newton ? all.data() + n : nullptr, th) < tol) break;
@@ -3297,6 +3427,7 @@ LAW_SIMD static void rest(Node& n, int64_t b, const double* Q, const double* H, 
 
 extern "C" ISOCLINE_API void law_offsets_c(void* node, const double* E, double* out) {
     const law::Node& n = *static_cast<law::Node*>(node);
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -3304,6 +3435,15 @@ extern "C" ISOCLINE_API void law_offsets_c(void* node, const double* E, double* 
         #pragma omp for schedule(dynamic, 1)
         for (int d = 0; d < n.D; ++d) { a.clear(); a.reserve((size_t)n.G); law::offset(n, E, d, a); out[d] = law::median(a.data(), (int64_t)a.size()); }
     }
+#else
+    law_mt::run_workers((int64_t)n.D, 1, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        std::vector<std::pair<double, double>> a;
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int d = (int)_mt_lo; d < (int)_mt_hi; ++d) { a.clear(); a.reserve((size_t)n.G); law::offset(n, E, d, a); out[d] = law::median(a.data(), (int64_t)a.size()); }
+        });
+    });
+#endif
 }
 
 // A gene that holds much of the information of a donor sets the donor's size, and then looks steady. So every gene is measured against the sizes that the other genes give: what a median changes by
@@ -3318,6 +3458,7 @@ extern "C" ISOCLINE_API void law_apart_c(void* node, const double* E, const doub
     // A gene moves the median by no more than tol if as much weight as half of its own lies within tol on both sides of it: those with weights up to `light` are left out.
     std::vector<double> mid((size_t)D), light((size_t)D), all((size_t)D, 0.0);
     bool any = false;
+#ifdef _OPENMP
     #pragma omp parallel reduction(||:any) num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -3332,11 +3473,32 @@ extern "C" ISOCLINE_API void law_apart_c(void* node, const double* E, const doub
             any = any || most > light[d];
         }
     }
+#else
+    {
+        std::atomic<bool> any_atom{false};
+        law_mt::run_workers((int64_t)D, 1, [&](int, int, auto&& _mt_next) {
+            const law::ThreadNoSubnormals guard;
+            std::vector<P> a;
+            _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                for (int d = (int)_mt_lo; d < (int)_mt_hi; ++d) {
+                    a.clear(); a.reserve((size_t)G); law::offset(n, E, d, a);
+                    const double m = mid[d] = law::median(a.data(), (int64_t)a.size());
+                    double most = 0.0, below = 0.0, above = 0.0;
+                    for (const P& v : a) { all[d] += v.second; most = std::max(most, v.second); if (v.first >= m - tol && v.first < m) below += v.second; if (v.first > m && v.first <= m + tol) above += v.second; }
+                    light[d] = 2.0 * std::min(below, above);
+                    if (most > light[d]) any_atom.store(true, std::memory_order_relaxed);
+                }
+            });
+        });
+        any = any_atom.load(std::memory_order_relaxed);
+    }
+#endif
     if (!any) return;
     n.look_valid = false;
     n.gw_valid = false;
     law::Raw<double> T;
     T.make((size_t)D * n.B * W);
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -3372,6 +3534,43 @@ extern "C" ISOCLINE_API void law_apart_c(void* node, const double* E, const doub
             for (int64_t g = G; g < n.B * W; ++g) t[g] = t[G - 1];  // the last group is filled up with the last gene
         }
     }
+#else
+    law_mt::run_workers((int64_t)D, 1, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        std::vector<P> a;
+        std::vector<int64_t> idx;
+        std::vector<std::pair<double, int64_t>> y;
+        std::vector<double> w, c;
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int d = (int)_mt_lo; d < (int)_mt_hi; ++d) {
+                double* t = &T[(size_t)d * n.B * W];
+                std::fill_n(t, (size_t)n.B * W, 0.0);
+                a.clear(); a.reserve((size_t)G); idx.clear(); idx.reserve((size_t)G); law::offset(n, E, d, a, &idx);
+                if (std::none_of(a.begin(), a.end(), [&](const P& v) { return v.second > light[d]; })) continue;
+                y.clear(); w.assign((size_t)G, 0.0);  // values, weights and genes in the order of the values
+                for (size_t j = 0; j < a.size(); ++j) { const int64_t g = idx[j]; y.emplace_back(a[j].first, g); w[g] = a[j].second; }
+                std::sort(y.begin(), y.end());
+                const int64_t K = (int64_t)y.size();
+                c.resize((size_t)K);
+                double tot = 0.0;
+                for (int64_t k = 0; k < K; ++k) c[k] = tot += w[y[k].second];
+                for (int64_t k = 0; k < K; ++k) {
+                    const double own = w[y[k].second], half = 0.5 * (tot - own);
+                    if (half <= 0.0 || own <= light[d]) continue;
+                    const auto first = [&](double at, bool more) {  // the first value, this one left out, up to which the weight reaches `at` (or exceeds it)
+                        const auto find = [&](double z) { return (more ? std::upper_bound(c.begin(), c.end(), z) : std::lower_bound(c.begin(), c.end(), z)) - c.begin(); };
+                        int64_t i = find(at);
+                        if (i >= k) i = std::max<int64_t>(find(at + own), k + 1);
+                        if (i >= K) i = K - 1 > k ? K - 1 : K - 2;
+                        return y[(size_t)i].first;
+                    };
+                    t[y[k].second] = 0.5 * (first(half * (1.0 - 1e-12), false) + first(half * (1.0 + 1e-12), true)) - mid[d];
+                }
+                for (int64_t g = G; g < n.B * W; ++g) t[g] = t[G - 1];  // the last group is filled up with the last gene
+            }
+        });
+    });
+#endif
     const bool first = n.off.empty();
     if (first) n.off.make(n.size());
     std::vector<double> Q(X, X + (size_t)D * p), H((size_t)D * p);
@@ -3382,12 +3581,21 @@ extern "C" ISOCLINE_API void law_apart_c(void* node, const double* E, const doub
         const double s = dot(j), one = s > 0.0 ? 1.0 / std::sqrt(s) : 0.0;
         for (int d = 0; d < D; ++d) { Q[(size_t)d * p + j] *= one; H[(size_t)d * p + j] *= one; }
     }
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         std::vector<double> r((size_t)D * W);
         #pragma omp for schedule(static)
         for (int64_t b = 0; b < n.B; ++b) law::rest(n, b, Q.data(), H.data(), tol, &T[0], first, r.data());
     }
+#else
+    law_mt::run_workers_static(n.B, [&](int, int, auto&& _mt_next) {
+        std::vector<double> r((size_t)D * W);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t b = _mt_lo; b < _mt_hi; ++b) law::rest(n, b, Q.data(), H.data(), tol, &T[0], first, r.data());
+        });
+    });
+#endif
 }
 
 // The marginal likelihood of every gene as a function of its donor variance, at K points over the range where it matters. It is computed at N Chebyshev points in a
@@ -3578,6 +3786,7 @@ extern "C" ISOCLINE_API void law_odds_c(void* node, int T, const double* E, int 
     law::Node& n = *static_cast<law::Node*>(node);
     using law::W;
     law::Kinds L((n.B + every - 1) / every * n.D * W, J + 1);  // a donor of W genes side by side
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -3609,6 +3818,40 @@ extern "C" ISOCLINE_API void law_odds_c(void* node, int T, const double* E, int 
             }
         }
     }
+#else
+    law_mt::run_workers((n.B + every - 1) / every, 1, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        law::Lanes f(n);
+        std::vector<double> t((size_t)n.D * J * W);
+        double e[W];
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t _mt_i = _mt_lo; _mt_i < _mt_hi; ++_mt_i) {
+                const int64_t b = _mt_i * every;
+                std::fill(t.begin(), t.end(), 0.0);
+                for (int k = 0; k < T; ++k) {
+                    for (int i = 0; i < W; ++i) e[i] = E[(size_t)k * n.G + std::min(b * W + i, n.G - 1)];
+                    f.take(n, b); f.variance(e);
+                    f.run(n.p, true, 100, 1e-3, nullptr);
+                    f.step(n.p, true, true);
+                    for (int d = 0; d < f.D; ++d) law::others(f, d, J, sizes, 1.0 / T, &t[(size_t)d * J * W]);
+                }
+                double neutral = 0.0;
+                if (f.compact) for (int k = 0; k < T; ++k) neutral += 1.0 / T;
+                for (int i = 0; i < n.filled(b); ++i) {
+                    int next = 0;
+                    for (int d = 0; d < n.D; ++d) {
+                        const bool present = next < f.rows(i) && f.donor(next, i) == d;
+                        for (int j = 0; j < J; ++j) {
+                            const double a = present ? t[((size_t)next * J + j) * W + i] : neutral;
+                            L.at((b / every * n.D + d) * W + i, j + 1) = std::max(a, 1e-35);
+                        }
+                        next += present;
+                    }
+                }
+            }
+        });
+    });
+#endif
     const law::ThreadNoSubnormals guard;
     std::vector<double> th((size_t)J + 1, 1e-4);
     th[0] = 1.0 - J * 1e-4;
@@ -4606,6 +4849,7 @@ extern "C" ISOCLINE_API int law_shapes_c(
         std::vector<double> point((size_t)parts * J), points, score(B), total(windows), mixed((size_t)B * J, 0.0), R0((size_t)B * J, 0.0), H0((size_t)B * JJ, 0.0);
         const auto restart = [&]() { for (int part = 0; part < parts; ++part) std::copy(common.begin(), common.end(), point.begin() + (size_t)part * J); };
         restart();
+#ifdef _OPENMP
         #pragma omp parallel num_threads(iso_rt::active_workers())
         {
             const law::ThreadNoSubnormals guard;
@@ -4613,6 +4857,15 @@ extern "C" ISOCLINE_API int law_shapes_c(
             #pragma omp for schedule(dynamic, 1)
             for (int c = 0; c < B; ++c) f.add(common.data(), first[c], first[c + 1], &R0[(size_t)c * J], &H0[(size_t)c * JJ]);  // sums at the common shares, where the two widest windows start
         }
+#else
+        law_mt::run_workers((int64_t)B, 1, [&](int, int, auto&& _mt_next) {
+            const law::ThreadNoSubnormals guard;
+            law::Shares f(L);
+            _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                for (int c = (int)_mt_lo; c < (int)_mt_hi; ++c) f.add(common.data(), first[c], first[c + 1], &R0[(size_t)c * J], &H0[(size_t)c * JJ]);
+            });
+        });
+#endif
         struct Walk { int b, end, tries; bool known; const double *R, *H; };  // over bins b..end-1; known: sums R and H over the genes of every bin at the point of the part that holds b
         std::vector<Walk> walks;
         std::vector<std::pair<int, int>> sums;  // walk, bin
@@ -4629,6 +4882,7 @@ extern "C" ISOCLINE_API int law_shapes_c(
             walks.clear();
             for (int part = 0; part < parts; part += chain) walks.push_back({part * 8, std::min((part + chain) * 8, B), 0, w < 2, R0.data(), H0.data()});
             bool more = true;
+#ifdef _OPENMP
             #pragma omp parallel num_threads(iso_rt::active_workers())
             {
                 const law::ThreadNoSubnormals guard;
@@ -4683,6 +4937,66 @@ extern "C" ISOCLINE_API int law_shapes_c(
                     }
                 }
             }
+#else
+            while (more) {
+                law_mt::run_workers((int64_t)walks.size(), 1, [&](int, int, auto&& _mt_next) {
+                    const law::ThreadNoSubnormals guard;
+                    law::Shares f(L);
+                    std::vector<double> r(J), h(JJ);
+                    _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                        for (int k = (int)_mt_lo; k < (int)_mt_hi; ++k) {
+                            Walk& a = walks[k];
+                            while (a.b < a.end && a.known) {
+                                const double* u = V + (size_t)a.b * B;
+                                double *m = &point[(size_t)(a.b / 8) * J], *to = &theta[(size_t)a.b * J], t = 0.0;
+                                std::fill(r.begin(), r.end(), 0.0); std::fill(h.begin(), h.end(), 0.0);
+                                for (int c = 0; c < B; ++c) {
+                                    if ((c == a.b && !own) || u[c] <= 0.0) continue;
+                                    t += u[c] * (double)(first[c + 1] - first[c]);
+                                    for (int j = 0; j < J; ++j) r[j] += u[c] * a.R[(size_t)c * J + j];
+                                    for (int k2 = 0; k2 < J; ++k2) { const double* s = a.H + (size_t)c * JJ + (size_t)k2 * J; double* to2 = &h[(size_t)k2 * J]; for (int j = 0; j <= k2; ++j) to2[j] += u[c] * s[j]; }
+                                }
+                                std::copy_n(m, J, to);
+                                const double g = t > 0.0 ? f.step(t, extra * t / (double)G, r.data(), h.data(), to) : 0.0;
+                                if (g * g > left * t) {
+                                    std::copy_n(to, J, m); a.known = false;
+                                    if (++a.tries < 200) break;
+                                }
+                                if (!own) score[a.b] = f.add(to, first[a.b], first[a.b + 1], nullptr, nullptr);
+                                a.tries = 0;
+                                if (++a.b % 8 == 0 && a.b < a.end) { std::copy_n(m, J, m + J); a.known = false; }
+                            }
+                        }
+                    });
+                });
+                sums.clear();
+                for (int k = 0; k < (int)walks.size(); ++k) {
+                    Walk& a = walks[k];
+                    if (a.b >= a.end) continue;
+                    a.known = true; a.R = &Rs[(size_t)k * B * J]; a.H = &Hs[(size_t)k * B * JJ];
+                    for (int c = 0; c < B; ++c) {
+                        bool use = false;
+                        for (int b = a.b; b < std::min(a.b / 8 * 8 + 8, B); ++b) use = use || V[(size_t)b * B + c] > 0.0;
+                        if (use) sums.push_back({k, c});
+                    }
+                }
+                more = !sums.empty();
+                if (more) {
+                    law_mt::run_workers((int64_t)sums.size(), 1, [&](int, int, auto&& _mt_next) {
+                        const law::ThreadNoSubnormals guard;
+                        law::Shares f(L);
+                        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                            for (int i = (int)_mt_lo; i < (int)_mt_hi; ++i) {
+                                const int k = sums[i].first, c = sums[i].second;
+                                double *R = &Rs[((size_t)k * B + c) * J], *H = &Hs[((size_t)k * B + c) * JJ];
+                                std::fill_n(R, J, 0.0); std::fill_n(H, JJ, 0.0);
+                                f.add(&point[(size_t)(walks[k].b / 8) * J], first[c], first[c + 1], R, H);
+                            }
+                        });
+                    });
+                }
+            }
+#endif
             if (own) { all += weight; for (size_t i = 0; i < theta.size(); ++i) mixed[i] += weight * theta[i]; continue; }
             total[v] = 0.0;
             for (double l : score) total[v] += l;
@@ -4692,6 +5006,7 @@ extern "C" ISOCLINE_API int law_shapes_c(
         }
         for (size_t i = 0; i < theta.size(); ++i) theta[i] = mixed[i] / all;
     }
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -4708,11 +5023,30 @@ extern "C" ISOCLINE_API int law_shapes_c(
             mean[order[g]] = m / s;
         }
     }
+#else
+    law_mt::run_workers_static(G, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> H((size_t)J * K);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = _mt_lo; g < _mt_hi; ++g) {
+                const double *Ag = A + order[g] * K, *xg = x + order[g] * K, *th = &theta[(size_t)bin[g] * J];
+                double *to = rho + order[g] * K, mx = -std::numeric_limits<double>::infinity(), s = 0.0, m = 0.0;
+                bells.at(K, xg, H.data());
+                std::fill_n(to, K, 0.0);
+                for (int j = 0; j < J; ++j) for (int k = 0; k < K; ++k) to[k] += th[j] * H[(size_t)j * K + k];
+                for (int k = 0; k < K; ++k) mx = std::max(mx, Ag[k]);
+                for (int k = 0; k < K; ++k) { const double w = law::vexp(Ag[k] - mx) * to[k]; s += w; m += w * xg[k]; }
+                mean[order[g]] = m / s;
+            }
+        });
+    });
+#endif
     return window;
 }
 
 // Shares pi of the variances s2 (M) under which effects b are most likely around the centre c, no fewer than half of the genes at the smallest; likelihoods L, fit: log of the largest of every gene.
 static void shares_around(int64_t G, int q, int M, const double* b, const double* var, const double* far, const double* E, const double* s2, const double* c, double tol, bool fresh, law::Kinds& L, double* pi, double* fit) {
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -4727,6 +5061,22 @@ static void shares_around(int64_t G, int q, int M, const double* b, const double
             fit[g] = mx;
         }
     }
+#else
+    law_mt::run_workers_static(G, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> e(M);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = _mt_lo; g < _mt_hi; ++g) {
+                double r2 = far[g] * var[g], mx = -std::numeric_limits<double>::infinity();
+                for (int j = 0; j < q; ++j) r2 += c[j] * (c[j] - 2.0 * b[g * q + j]);
+                r2 = std::max(r2, 0.0);
+                for (int m = 0; m < M; ++m) { const double t = var[g] + s2[m] * E[g]; e[m] = -0.5 * (r2 / t + q * law::vlog(t)); mx = std::max(mx, e[m]); }
+                for (int m = 0; m < M; ++m) L.at(g, m) = std::max(law::vexp(e[m] - mx), 1e-35);
+                fit[g] = mx;
+            }
+        });
+    });
+#endif
     { const law::ThreadNoSubnormals guard; law::Shares f(L); f.solve(1.0 / M, tol, fresh, pi); }
     if (M > 1 && pi[0] < 0.5) {
         double rest = 0.0; for (int m = 1; m < M; ++m) rest += pi[m];
@@ -4817,6 +5167,7 @@ extern "C" ISOCLINE_API void law_effects_c(
 ) {
     law::Kinds L(G, M);
     std::vector<double> shift(G);
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -4836,6 +5187,27 @@ extern "C" ISOCLINE_API void law_effects_c(
             for (int m = 0; m < M; ++m) L.at(g, m) = std::max(r[m] / top, 1e-35);
         }
     }
+#else
+    law_mt::run_workers_static(G, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        const int P = (M + law::W - 1) / law::W;  // vectors of effect sizes
+        std::vector<double> a(K), e(K), le((size_t)P * law::W * K), size((size_t)P * law::W, 0.0), r((size_t)P * law::W);
+        std::copy(s2, s2 + M, size.begin());
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = _mt_lo; g < _mt_hi; ++g) {
+                const double *Ag = A + g * K, *bg = bt + g * K, *vg = v + g * K;
+                double mx = -std::numeric_limits<double>::infinity(), lmx, top = 0.0;
+                for (int k = 0; k < K; ++k) mx = std::max(mx, Ag[k]);
+                for (int k = 0; k < K; ++k) { a[k] = law::vexp(Ag[k] - mx) * rho[g * K + k]; e[k] = law::vexp(x[g * K + k]); }
+                lmx = law::densities(K, P, q, bg, vg, a.data(), e.data(), size.data(), le.data(), r.data());
+                for (int m = 0; m < M; ++m) top = std::max(top, r[m]);
+                top = std::max(top, 1e-300);
+                shift[g] = lmx + std::log(top);
+                for (int m = 0; m < M; ++m) L.at(g, m) = std::max(r[m] / top, 1e-35);
+            }
+        });
+    });
+#endif
     const law::ThreadNoSubnormals guard;
     law::Shares f(L);
     f.solve(1.0 / M, tol, true, pi);
@@ -5341,6 +5713,7 @@ extern "C" ISOCLINE_API void law_pool_c(int64_t G, int J, int64_t nt, const floa
     const int64_t n = (nt + law::W - 1) / law::W * law::W;
     std::vector<double> S((size_t)law::BLOCKS * n, 0.0), grid(T, T + nt);
     grid.resize((size_t)n, T[nt - 1]);
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -5352,6 +5725,19 @@ extern "C" ISOCLINE_API void law_pool_c(int64_t G, int J, int64_t nt, const floa
                 law::survival(J, e.data(), l.data(), n, grid.data(), 1.0, r.data(), &S[(size_t)bl * n]);
             }
     }
+#else
+    law_mt::run_workers_static((int64_t)law::BLOCKS, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> r((size_t)n), e(J), l(J);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int bl = (int)_mt_lo; bl < (int)_mt_hi; ++bl)
+                for (int64_t g = G * bl / law::BLOCKS; g < G * (bl + 1) / law::BLOCKS; ++g) {
+                    std::copy_n(E + g * J, J, e.begin()); std::copy_n(lP + g * J, J, l.begin());
+                    law::survival(J, e.data(), l.data(), n, grid.data(), 1.0, r.data(), &S[(size_t)bl * n]);
+                }
+        });
+    });
+#endif
     for (int64_t t = 0; t < nt; ++t) {
         double s = 0.0;
         for (int bl = 0; bl < law::BLOCKS; ++bl) s += S[(size_t)bl * n + t];
@@ -5769,6 +6155,7 @@ extern "C" ISOCLINE_API void csr_scan_c(int64_t n, const int64_t* ptr, const voi
     std::vector<double> part((size_t)blocks * 5);
     const auto scan = [&](auto* v) {
         typedef typename std::remove_const<typename std::remove_pointer<decltype(v)>::type>::type T;
+#ifdef _OPENMP
         #pragma omp parallel for schedule(static) num_threads(iso_rt::active_workers())
         for (int64_t b = 0; b < blocks; ++b) {
             T lo = std::numeric_limits<T>::infinity(), hi = -lo;
@@ -5791,6 +6178,28 @@ extern "C" ISOCLINE_API void csr_scan_c(int64_t n, const int64_t* ptr, const voi
             double* o = &part[(size_t)b * 5];
             o[0] = (double)bad; o[1] = (double)lo; o[2] = (double)hi; o[3] = (double)zero; o[4] = (double)odd;
         }
+#else
+        law_mt::run_workers_static(blocks, [&](int, int, auto&& _mt_next) {
+            _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                for (int64_t b = _mt_lo; b < _mt_hi; ++b) {
+                    T lo = std::numeric_limits<T>::infinity(), hi = -lo;
+                    int64_t bad = 0, zero = 0, odd = 0;
+                    for (int64_t r = b * 4096; r < std::min(n, (b + 1) * 4096); ++r) {
+                        double s = 0.0;
+                        int32_t x = 0, y = 0, z = 0;
+                        for (int64_t i = ptr[r]; i < ptr[r + 1]; ++i) {
+                            const T a = v[i], d = a - std::floor(a + (T)0.5);
+                            s += a; x += !(a - a == 0); y += a == 0; z += d > (T)1e-4 || d < (T)-1e-4;
+                            lo = a < lo ? a : lo; hi = a > hi ? a : hi;
+                        }
+                        total[r] = s; bad += x; zero += y; odd += z;
+                    }
+                    double* o = &part[(size_t)b * 5];
+                    o[0] = (double)bad; o[1] = (double)lo; o[2] = (double)hi; o[3] = (double)zero; o[4] = (double)odd;
+                }
+            });
+        });
+#endif
     };
     if (bytes == 4) scan(static_cast<const float*>(values)); else scan(static_cast<const double*>(values));
     what[0] = 0.0; what[1] = std::numeric_limits<double>::infinity(); what[2] = -what[1]; what[3] = what[4] = 0.0;
@@ -6876,6 +7285,7 @@ extern "C" ISOCLINE_API void law_pursue_c(int64_t n, int p, const double* F, con
         return;
     }
     const int pitch = law::byte_pitch(n, d, D);
+#ifdef _OPENMP
     #pragma omp parallel num_threads(iso_rt::active_workers())
     {
         const law::ThreadNoSubnormals guard;
@@ -6910,6 +7320,42 @@ extern "C" ISOCLINE_API void law_pursue_c(int64_t n, int p, const double* F, con
             }
         }
     }
+#else
+    law_mt::run_workers((int64_t)S, 1, [&](int, int, auto&& _mt_next) {
+        const law::ThreadNoSubnormals guard;
+        std::vector<double> x((size_t)n), v(p), A(p), B(p);
+        law::Direction H(D, pitch);
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int s = (int)_mt_lo; s < (int)_mt_hi; ++s) {
+                double* best = V + (size_t)s * p; double* o = out + (size_t)s * 3;
+                std::copy_n(best, p, v.data());
+                o[0] = -1e300; o[1] = o[2] = 0.0;
+                for (int it = 0; it < rounds; ++it) {
+                    double l = 0.0, from, w;
+                    for (double a : v) l += a * a;
+                    l = 1.0 / std::max(std::sqrt(l), 1e-300);
+                    for (double& a : v) a *= l;
+                    law::along(n, p, F, v.data(), x.data());
+                    if (!H.fill(n, x.data(), d, &from, &w)) break;
+                    const law::Gap g = H.peak<true>(nw, widths, table);
+                    if (g.evidence <= (o[0] > 0.0 ? o[0] * (1.0 + 1e-6) : 0.0)) break;
+                    const double c = from + g.middle * w, h = g.half * w;
+                    o[0] = g.evidence; o[1] = c; o[2] = h;
+                    std::copy(v.begin(), v.end(), best);
+                    if (it + 1 == rounds) break;
+                    int64_t na = 0, nb = 0;
+                    std::fill(A.begin(), A.end(), 0.0); std::fill(B.begin(), B.end(), 0.0);
+                    for (int64_t i = 0; i < n; ++i) {
+                        const double* f = F + i * p;
+                        if (x[i] < c - h) { ++na; for (int j = 0; j < p; ++j) A[j] += f[j]; } else if (x[i] > c + h) { ++nb; for (int j = 0; j < p; ++j) B[j] += f[j]; }
+                    }
+                    if (na == 0 || nb == 0) break;
+                    for (int j = 0; j < p; ++j) v[j] = B[j] / (double)nb - A[j] / (double)na;
+                }
+            }
+        });
+    });
+#endif
 }
 
 // From the centre of a cloud F (n, p), the origin, to the mean of the `near` cells nearest to each of the given cells (S): directions V (S, p).
@@ -7010,6 +7456,7 @@ extern "C" ISOCLINE_API void law_sides_c(int64_t n, const int64_t* row, const in
     law::Raw<double> sums;
     sums.make(parts * size);
     law::Rows{ptr, index, value, wide, kind}.with([&](const auto* ix, const auto* val) {
+#ifdef _OPENMP
         #pragma omp parallel num_threads(iso_rt::active_workers())
         {
             std::vector<double> u((size_t)Q * K), y((size_t)G); std::vector<int32_t> c((size_t)G);
@@ -7029,9 +7476,38 @@ extern "C" ISOCLINE_API void law_sides_c(int64_t n, const int64_t* row, const in
                 }
             }
         }
+#else
+        law_mt::run_workers((int64_t)parts, 1, [&](int, int, auto&& _mt_next) {
+            std::vector<double> u((size_t)Q * K), y((size_t)G); std::vector<int32_t> c((size_t)G);
+            _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                for (int b = (int)_mt_lo; b < (int)_mt_hi; ++b) {
+                    std::fill_n(&sums[b * size], size, 0.0);
+                    for (int64_t i = n * b / parts; i < n * (b + 1) / parts; ++i) {
+                        for (int j = 0; j < k; ++j) u[j] = up[at[i] * k + j];
+                        u[k] = 1.0;
+                        if constexpr (sizeof(*ix) == 2 && sizeof(*val) == 1) {
+                            const int64_t l = ptr[row[i]], npos = ptr[row[i] + 1] - l;
+                            for (int q = 0; q < Q; ++q) law::row_add(K, npos, ix + l, val + l, &u[(size_t)q * K], &sums[b * size + (size_t)q * G * K]);
+                            continue;
+                        }
+                        const int64_t m = law::read_row(ix, val, ptr[row[i]], ptr[row[i] + 1], c.data(), y.data());
+                        for (int q = 0; q < Q; ++q) law::row_add(K, m, c.data(), y.data(), &u[(size_t)q * K], &sums[b * size + (size_t)q * G * K]);
+                    }
+                }
+            });
+        });
+#endif
     });
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(iso_rt::active_workers())
     for (int64_t g = 0; g < G; ++g) for (int b = 0; b < parts; ++b) for (int j = 0; j <= k; ++j) S[g * (k + 1) + j] += sums[b * size + ((size_t)(j / K) * G + g) * K + j % K];
+#else
+    law_mt::run_workers_static(G, [&](int, int, auto&& _mt_next) {
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = _mt_lo; g < _mt_hi; ++g) for (int b = 0; b < parts; ++b) for (int j = 0; j <= k; ++j) S[g * (k + 1) + j] += sums[b * size + ((size_t)(j / K) * G + g) * K + j % K];
+        });
+    });
+#endif
 }
 
 // Weights w (G, k) of the genes for k cuts, from sums S (G, k + 1) over the cells above each and over all: the log ratio of a gene's shares on the two sides, each shrunk to the common share by the
@@ -7076,8 +7552,16 @@ extern "C" ISOCLINE_API void law_place_c(int64_t n, const int64_t* row, const in
     const int K = k <= 4 && !reach ? 4 : law::W, Q = lane ? 0 : (k + K - 1) / K;
     law::Raw<double> A;  // the weights in groups of K columns
     A.make((size_t)Q * G * K);
+#ifdef _OPENMP
     #pragma omp parallel for schedule(static) num_threads(iso_rt::active_workers())
     for (int64_t g = 0; g < G; ++g) for (int j = 0; j < Q * K; ++j) A[((size_t)(j / K) * G + g) * K + j % K] = j < k ? M[g * k + j] : 0.0;
+#else
+    law_mt::run_workers_static(G, [&](int, int, auto&& _mt_next) {
+        _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+            for (int64_t g = _mt_lo; g < _mt_hi; ++g) for (int j = 0; j < Q * K; ++j) A[((size_t)(j / K) * G + g) * K + j % K] = j < k ? M[g * k + j] : 0.0;
+        });
+    });
+#endif
     const auto apply = [&](int64_t a, int64_t m, const auto* cols, const auto* vals) {
         double s[law::W], lo[law::W], hi[law::W];
         for (int q = 0; q < Q; ++q) {
@@ -7091,6 +7575,7 @@ extern "C" ISOCLINE_API void law_place_c(int64_t n, const int64_t* row, const in
         }
     };
     law::Rows{ptr, index, value, wide, kind}.with([&](const auto* ix, const auto* val) {
+#ifdef _OPENMP
         #pragma omp parallel num_threads(iso_rt::active_workers())
         {
             std::vector<double> y((size_t)G); std::vector<int32_t> c((size_t)G);
@@ -7113,6 +7598,30 @@ extern "C" ISOCLINE_API void law_place_c(int64_t n, const int64_t* row, const in
                 apply(a, m, c.data(), y.data());
             }
         }
+#else
+        law_mt::run_workers_static((n + 255) / 256, [&](int, int, auto&& _mt_next) {
+            std::vector<double> y((size_t)G); std::vector<int32_t> c((size_t)G);
+            _mt_next([&](int64_t _mt_lo, int64_t _mt_hi) {
+                for (int64_t b = _mt_lo; b < _mt_hi; ++b) for (int64_t i = b * 256; i < std::min(n, (b + 1) * 256); ++i) {
+                    const int64_t from = ptr[row[i]], to = ptr[row[i] + 1], a = at[i];
+                    if (lane) {
+                        const double* w = M + lane[a]; double t = 0.0;
+                        for (int64_t e = from; e < to; ++e) t += (double)val[e] * w[(size_t)ix[e] * k];
+                        x[a] = t / L[a];
+                        continue;
+                    }
+                    if constexpr (sizeof(*ix) == 2 && sizeof(*val) == 1) {
+                        if (!std::memchr(val + from, 0, (size_t)(to - from))) {
+                            apply(a, to - from, ix + from, val + from);
+                            continue;
+                        }
+                    }
+                    const int64_t m = law::read_row(ix, val, from, to, c.data(), y.data());
+                    apply(a, m, c.data(), y.data());
+                }
+            });
+        });
+#endif
     });
 }
 
@@ -7783,14 +8292,13 @@ static void csr_pgf_integral_indexed_impl(
             if (d >= 0 && d < D && ell[r] > 0.0) bucket_rows[(size_t)cur[(size_t)d]++] = r;
         }
     }
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(iso_rt::active_workers())
-    for (int d = 0; d < D; ++d) {
+    const auto run_donor = [&](int d) {
         const int64_t lo = counts[(size_t)d], hi = counts[(size_t)d + 1];
         const int64_t n = hi - lo;
-        if (n < 3) continue;
+        if (n < 3) return;
         double sum_ell = 0.0;
         for (int64_t i = lo; i < hi; ++i) sum_ell += ell[bucket_rows[(size_t)i]];
-        if (sum_ell <= 0.0) continue;
+        if (sum_ell <= 0.0) return;
         const double inv_mean = (double)n / sum_ell;
         double t = 0.0, u = 0.0;
         for (int64_t i = lo; i < hi; ++i) {
@@ -7851,7 +8359,15 @@ static void csr_pgf_integral_indexed_impl(
             for (int64_t g=0;g<G;++g) dg[g]=(dg[g]-mean)*(dg[g]-mean);
             y[3]=pair_sum(dg,G);
         }
-    }
+    };
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(dynamic, 1) num_threads(iso_rt::active_workers())
+    for (int d = 0; d < D; ++d) run_donor(d);
+#else
+    law_mt::run_chunks((int64_t)D, 1, [&](int64_t _mt_lo, int64_t _mt_hi) {
+        for (int d = (int)_mt_lo; d < (int)_mt_hi; ++d) run_donor(d);
+    });
+#endif
 }
 
 static void pgf_accumulate(
@@ -8578,6 +9094,7 @@ int gather(I n, I G, I K, I D, I chunk, const I* p, const Col* col, const Value*
 template <class Value, class Col>
 void moment(I D, I G, const I* p, const Col* col, const Value* data, const I* index, const I* rows,
         const double* ell, double* y2, double* yl) {
+#ifdef _OPENMP
     #pragma omp parallel for schedule(dynamic, 1) num_threads(iso_rt::active_workers())
     for (I d = 0; d < D; ++d) {
         double *a = y2 + d * G, *b = yl + d * G;
@@ -8590,6 +9107,21 @@ void moment(I D, I G, const I* p, const Col* col, const Value* data, const I* in
             }
         }
     }
+#else
+    law_mt::run_chunks(D, 1, [&](int64_t _mt_lo, int64_t _mt_hi) {
+        for (I d = _mt_lo; d < _mt_hi; ++d) {
+            double *a = y2 + d * G, *b = yl + d * G;
+            std::fill_n(a, G, 0.0); std::fill_n(b, G, 0.0);
+            for (I t = index[d]; t < index[d+1]; ++t) {
+                const I row = rows[t]; const double e = ell[row];
+                for (I s = p[row]; s < p[row+1]; ++s) {
+                    const I j = col[s]; const double v = data[s];
+                    a[j] += v*v; b[j] += v*e;
+                }
+            }
+        }
+    });
+#endif
 }
 
 template <class F>
