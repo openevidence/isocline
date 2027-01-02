@@ -542,6 +542,7 @@ def _bulk_impl(
     formula, contrast: the design and what to test in it (a column or factor name, a list of them, `("factor", "B", "C")`, or a matrix `L` for `L @ beta = 0`).
     block: column that names the patient (animal, plate) of every sample. A patient is one unit: samples under different conditions are compared inside the
     patient, patients under one condition with each other, and repeated samples under one condition count once.
+    A DataFrame of counts needs a unique sample ID in every row; name the patient of repeated samples with `block`.
     offset: log exposures (samples x genes), for example transcript lengths; weights: relative precision of the samples; lfc_threshold: test for a log2 fold
     change larger than this.
     """
@@ -563,6 +564,9 @@ def _bulk_impl(
         if metadata.index.has_duplicates:
             dups = pd.Index(metadata.index[metadata.index.duplicated()]).unique().tolist()[:5]
             raise ValueError(f"metadata.index contains duplicate sample IDs: {dups}.")
+        if counts.index.has_duplicates:
+            dups = counts.index[counts.index.duplicated()].unique().tolist()[:5]
+            raise ValueError(f"counts.index contains duplicate sample IDs: {dups}.")
         sample_ids = list(counts.index)
         if not set(sample_ids).issubset(set(metadata.index)):
             if counts.shape[1] == len(metadata) and set(counts.columns).issubset(set(metadata.index)):
